@@ -1,0 +1,147 @@
+---
+type: spec
+id: SPEC-003
+phase: "P2 Mandate Verification"
+track: A
+status: approved
+owner: ivan
+adr:
+  - ADR-104
+  - ADR-105
+  - ADR-113
+  - ADR-115
+  - ADR-117
+  - ADR-106
+  - ADR-109
+  - ADR-110
+  - ADR-118
+  - ADR-129
+  - ADR-130
+created: 2026-11-20
+---
+<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: e95cbff7ae54ecd0fa88475fa358530170f5f646ea84bbefd9c75ffc614cf471 | content-sha256: eca9c83240a186cb097d91078ab36710cf7d38f5fc2e0d6a0c97110f8e992f62 -->
+
+# SPEC-003 Mandate Verification
+
+## Problem
+P1 moves money correctly but asks no questions: anyone who can reach `POST /v1/payments` gets a payment. The product's claim starts here — an agent may spend only what it was authorised to spend, and a tampered, replayed or over-scoped authorisation is refused with a reason. This is also the first phase whose content is the dissertation's contribution rather than its foundation.
+
+**Sequencing (Ivan, 2026-11-20):** the subtasks are ordered **slice first**. Subtasks 1–7 are a vertical slice that ends in a working demo — an agent is refused for a real reason, on the real gateway, visible in the console. They are all P2 deliverables, not a detour; taking them first means something demonstrable exists about two weeks in, before the S1 progress report. Subtasks 8 onward complete P2's full scope.
+
+## Goal and non-goals
+**Goal:** a payment is created only when it presents a verifiable mandate chain. The gateway verifies an Ed25519 JWS signature over the mandate's payload bytes exactly as received, before parsing them (no canonicalisation, nothing re-serialised: open question 1, ADR-130), rejects a replayed nonce, rejects a cart that is not a subset of its intent, and records every decision with a reason code. Agent keys, merchant binding, protocol adapters and the remaining threat-model attacks follow in the same phase.
+
+**Non-goals:** policy limits, velocity and split-purchase detection (P3); risk scoring (P4); the hash-chained audit log (P5) — this phase writes a plain decision record; the load and attack evaluation (P6); the real console (P7) — this phase wires one existing screen only; real money or real card data (ADR-105).
+
+## User stories
+1. As a person delegating to an agent, I can be sure the agent cannot buy something my mandate did not authorise.
+2. As an agent platform, a refusal tells me which check failed and why, in a reason code I can act on.
+3. As the operator, I can see a refused payment in the console and read the chain that caused the refusal.
+4. As the developer, I can run one command and watch a prompt-injected cart be rejected.
+
+## Acceptance criteria
+Each maps to at least one automated test in CI unless marked *local*.
+
+- [ ] **AC1 Subset:** a cart mandate that is not a subset of its intent mandate is always rejected, with a reason code naming the field that failed. (Threat model attack 1.)
+- [ ] **AC2 Replay:** a replayed mandate never succeeds twice, including under concurrent submission of the same nonce. (Attack 2.)
+- [ ] **AC3 Signature:** a mandate with a tampered body, a wrong key or an absent signature is rejected. A malformed mandate and a failed signature give **distinct** reason codes, so "we could not parse it" is never reported as "it was not authorised".
+- [ ] **AC4 Expiry and skew:** a mandate past its expiry is rejected; the accepted clock skew is a stated constant with a test at each boundary.
+- [ ] **AC5 Fail closed:** when verification cannot complete — a key store that is unreachable, a nonce store that is down — the payment is refused, never allowed. Refusal and unavailability give distinct reason codes.
+- [ ] **AC6 No mandate content in logs:** structured logs carry mandate and agent identifiers and digests, never mandate bodies, payer names, merchant names or item descriptions. A canary value in a mandate never appears in log output. (ADR-105, ADR-110; the Data Management Plan's claim depends on this.)
+- [ ] **AC7 Budget:** mandate verification, **including the JWS signature check**, adds under **3 ms at p99** in a microbenchmark (the mandate stage's budget in Strata/Project/Architecture). Measured with `make bench` and recorded in the baseline note. The 2 ms in Architecture is the RFC 9421 transport signature, measured at subtask 12. *(Restated 2026-11-26, Ivan: it read "2 ms signature + 3 ms mandate", which put the JWS check in the transport signature's budget.)*
+- [ ] **AC8 Demo:** one command runs the slice end to end — an agent submits a prompt-injected cart, the gateway refuses it, and the console's Decisions screen shows the refusal and its reason, reading the real gateway. *local*
+- [ ] **AC9 Honesty label:** the console's prototype notice names exactly what the gateway now implements. Anything still simulated is still declared simulated. The notice's positive list grows only in the step that ships the thing it names.
+- [ ] **AC10 Registry and key rotation:** an agent key can be rotated and revoked; a revoked key's mandate is rejected even if otherwise valid.
+- [ ] **AC11 Merchant binding:** a checkout host that differs from the mandate's merchant is rejected. (Attack 4.)
+- [ ] **AC12 Scope:** a mandate scoped to one category cannot authorise another. (Attack 6.)
+- [ ] **AC13 Adapters:** AP2 and Visa TAP inputs map onto the internal mandate format behind one interface (ADR-104), and each adapter passes a shared contract suite.
+
+## Design notes
+**API:** `POST /v1/payments` gains a mandate envelope. Refusals are RFC 9457 problems with a `code` member drawn from a closed set of reason codes. The OpenAPI file (ADR-129) is extended in the same step as each change, not after.
+
+**Data:** new tables owned by their own package per ADR-117 — agents and their keys, nonces (Redis for single-use plus expiry, PostgreSQL for the revocation list), and a plain `decisions` record with the reason code, the mandate digests and the timing. `payments.mandate_id` stops being nullable at the end of the phase, not at its start.
+
+**Reason codes are a contract.** The closed set is defined once, in one place, with the same discipline as the idempotency hash scope (ADR-118): adding a code is additive, changing or removing one is a breaking change.
+
+**Rules carried from P1's exit review.** Every new check gets a test that fails when the check is removed — the mutation standard, not the coverage standard. No guard may fail silently: a verification path that cannot run reports that it could not run, and never reports success. No comment states a reason that is not verifiable from the code or a cited ADR.
+
+**Performance budget:** 3 ms p99 for mandate verification including the JWS check (AC7), plus 2 ms for the RFC 9421 transport signature at subtask 12: 5 ms of the 25 ms total. Measured, not asserted.
+
+## Reuse plan
+| Need | Reuse / extend / new | Registry item or new home |
+|---|---|---|
+| Transaction helper, serializable retries | reuse | `store.Serializable` |
+| Payment creation and its idempotency | reuse | `payments.CreateIdempotent`, `idem` |
+| Failing a payment that never reached the rail | none needed (corrected 2026-11-26) | SPEC-002/19 removed `MarkFailed` and added no "fail before rail" call (Ivan's shape B). Subtask 5 refuses **before** a payment is created, so there is no payment to fail; if P2 ever needs a failed row, it adds the edge, reason value and migration with that caller (P2 Mandate Verification) |
+| HTTP edge, problem responses, redacting logger | reuse | `httpx` |
+| Rate limiting a public endpoint | reuse | `httpx.RateLimiter` |
+| Nonce store | extend | Redis, alongside the idempotency lock |
+| Mandate format, JWS over the received payload bytes (no canonicalisation, ADR-130), Ed25519 | new | `gateway/internal/mandate` |
+| Agent registry and key rotation | new | `gateway/internal/agent` |
+| Decision record | new | `gateway/internal/decision` |
+| Protocol adapters | new | `mandate/ap2`, `mandate/tap` behind one interface (ADR-104) |
+| Console Decisions screen | extend | `console/src/api` — swap the mock for the real client on this path only |
+
+## Subtasks
+Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Loop.
+
+**The slice (subtasks 1–7): ends in a demo.**
+- [x] 1. Internal mandate format and JSON schema, with a stated answer to "what exactly does the signature cover": the payload bytes as received, never a canonical form (ADR-130). *(Title reworded 2026-11-26: it read "canonicalisation rule", which open question 1 removed.)*
+  - **Settled by open question 1 (Ivan, 2026-11-26):** there is no canonicalisation rule. The signature covers **the payload bytes as received** (JWS, payload = base64url of the literal JSON), verified before parsing; nothing is re-serialised for verification. The step writes that down as the format's stated answer.
+  - **Same step (open question 4):** the Data Management Plan states mandate content is synthetic only, before any mandate data exists, and Ethics Answers is checked to agree.
+  - **Decisions at planning (Ivan, 2026-11-26; ADR-130):**
+    1. **Vocabulary:** `type` is `intent` or `cart`. That is our vocabulary; the AP2 open/closed correspondence is documentation, not a contract (otherwise subtask 13 would feel obliged to make the internal format track AP2's naming, which inverts ADR-104). ADR-109 stays proposed, decided at 13. The payment mandate (the phase note and Architecture list three types) is outside the slice.
+    2. **Fields, frozen at `v: 1`.** Unknown members are rejected, so any new field is a version bump. Intent: `v`, `type`, `mandate_id`, `payer_account_id`, `agent_id`, `max_amount` (int64 minor units, > 0), `currency` (ISO 4217; GBP-only stays a `payments` rule), `payees`, `issued_at`, `expires_at` (Unix seconds), `nonce` (128-bit, base64url). Cart: `v`, `type`, `mandate_id`, `intent_digest` (SHA-256 of the intent's received payload bytes), `agent_id`, `payee_account_id`, `items[{description, quantity, unit_amount}]`, `amount` (= Σ items, overflow-checked), `currency`, `issued_at`, `expires_at`, `nonce`. **`payees` is the slice's deliberate simplification:** a real mandate scopes by merchant class or category rather than enumerating accounts, which is what subtasks 10 and 11 add. Merchant host and category are not added now as optional fields (dead schema, as open question 5 rejects).
+    3. **Algorithm and header:** see subtask 2 (`EdDSA` only, `kid` required, `crit` rejected). Written down in `doc.go` and ADR-130 here; enforced in 2.
+    4. **Source of truth:** the Go types and strict parser enforce; `gateway/api/mandate.schema.json` (JSON Schema 2020-12) is the published contract, kept in step by a drift test. No runtime schema validator (ADR-129).
+    5. **Schema location:** `gateway/api/mandate.schema.json` now; referenced from `openapi.json` in 5, when the envelope reaches `POST /v1/payments` (it can't be the request body schema itself: the payload travels base64url-encoded inside the JWS).
+    6. **Strict JSON via `encoding/json/v2`** (available without a GOEXPERIMENT flag in Go 1.27.1, checked 2026-11-26): it rejects duplicate members, trailing data and invalid UTF-8, and its default name matching is case-sensitive. It accepts `null` as 0, so `null` gets an explicit check; case sensitivity is set explicitly anyway (`MatchCaseInsensitiveNames(false)`), so a changed default can't loosen it. *(Corrected at verify, 2026-11-26: this said v2 matches `{"A":…}` to field `a`. Claude's probe had reused one variable across calls, so a value left by the previous call looked like a match; the tester's fresh probe and `TestJSONv2_DefaultIsCaseSensitive` show the default is case-sensitive.)* **The standard library is now part of the trusted computing base for signature verification:** separate tests assert each strictness property relied on (duplicates, trailing data, invalid UTF-8, case variants, `null` rejected), apart from the mutants. Mutants test our code; these test `encoding/json/v2`'s behaviour, so a Go upgrade that loosens one turns a test red instead of quietly widening the parser.
+    7. **Limits form one envelope, with the binding limit documented.** Payload ≤ 16 KiB, ≤ 100 items, nesting depth ≤ 4, description ≤ 256 bytes. These aren't independent: 100 items at 256-byte descriptions is ~25 KB, past the 16 KiB cap, so at maximum description length the item limit is unreachable. `doc.go` states which limit binds first for which input, and **each off-by-one test uses an input where that limit is the binding one** (e.g. 101 short items well under 16 KiB), so "101 items rejected" can't pass because of the size cap. The JWS edge limit (subtask 2) is derived in code from the payload limit, not set separately.
+  - **As built (2026-11-26, reviewed and fixed 2026-12-19):** `gateway/internal/mandate/` (`doc.go`, `mandate.go`, `parse.go`, tests, `testdata/` vectors marked TEST-ONLY) and `gateway/api/mandate.schema.json`. Decisions 1–7 met as planned; parsers stay unexported until subtask 2. Open question 4: the Data Management Plan §1 and Ethics Answers both state mandate content is synthetic (checked at review). Built and verified on 2026-11-26 in a session that ended without `/wrap-up`; reconciled 2026-12-19.
+  - **Review (2026-12-19):** 0 blockers, 7 shoulds, 5 nits. Applied: S1 `prescan` returns `ErrMalformed` on every `ReadToken` error (the `io.EOF` success branch is gone); S2 the top-level-object check kept and given its own test (`TestPrescan_TopLevelMustBeObject`); S3 the drift test also pins the `type` consts and the nonce, digest and UUID patterns to the parser's constants; S4 the schema's `Uuid` gains the lowercase pattern the parser enforces; S5 two why-comments reworded to what the code shows; nit 1 one property per stdlib probe (unknown members and case sensitivity split, invalid UTF-8 in a member name added, each with only the option that provides it); nits 3–5 comments (benchmark is not AC7's figure; ADR-109 cited; schema no longer claims verification that doesn't exist yet). Nit 2: Registry note only (second `jsonMembers` copy). S6: the `CLAUDE.md` edits from the P1 exit review committed separately. S7: Repo Kit copies synced. Mutants: S1 (error → nil, and the old `io.EOF` branch), S2 (check disabled) and S3 (`nonceBytes` changed) each turn a test red. 86 PASS lines, `-race`, `vet`, golangci-lint clean.
+  - **Carried to subtask 2:** add a test that pins verify-before-parse (a payload that fails verification is never handed to `parseIntent`/`parseCart`); only then may `mandate.schema.json` and `doc.go` state it as fact.
+- [ ] 2. Ed25519 verification over the received payload bytes, before parsing (ADR-130); distinct reason codes for malformed and unauthorised (AC3). A single hard-coded test key, no registry yet. *(Reworded 2026-11-26: it read "over the canonical form".)*
+  - The test key is a committed, test-only fixed vector made by a committed generator script (open question 2).
+  - **Header (Ivan, 2026-11-26, planning of 1):** `alg` must be exactly `EdDSA`; a missing `alg`, `none` or any other value is rejected. `kid` is **required** from the format's first version (subtask 8's registry needs it to find the key, and adding it later would be a version bump). `crit` is rejected outright, and so is any header member other than `alg`, `kid` and `typ`. JWS compact parsing lives here, not in 1: a split-and-decode without verification would hand back unverified bytes.
+- [ ] 3. Nonce single-use and expiry in Redis, correct under concurrent submission; expiry and skew constants with boundary tests (AC2, AC4).
+  - **Nonce retention is derived, not set** (open question 3): maximum mandate lifetime + 2 × clock-skew tolerance, computed in code, with an assertion that it holds.
+  - **Namespace the two nonces in the store** (Ivan, 2026-11-26): intent and cart nonces use distinct key prefixes, so an intent's nonce can't be replayed as a cart's. Test: the same nonce value is accepted once as an intent and once as a cart, and refused the second time in each.
+- [ ] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
+  - **Semantic comparison of two parsed mandates, field by field, not canonicalisation** (open question 1, consequence 1).
+  - **Binding checks (Ivan, 2026-11-26; ADR-130).** `intent_digest` binds the cart to the exact signed intent bytes, so a cart can't be paired with a different version of its intent. But the digest binds **content, not the actor**: a cart signed by agent B could reference agent A's intent by digest. So this step also checks, each with its own reason code and a test that fails when the check is removed:
+    1. **The key that signed the cart belongs to the agent named in the intent.** This is the real authority check. The cart's `agent_id` is defence in depth: it must equal both the signing key's owner and the intent's `agent_id`.
+    2. Cart `amount` ≤ intent `max_amount`.
+    3. Cart `currency` = intent `currency` (otherwise a cart in a weaker currency runs against a GBP ceiling).
+    4. Cart `payee_account_id` ∈ intent `payees`.
+    5. **The effective expiry is the earlier of the two,** computed once as a derived value (`min(intent.expires_at, cart.expires_at)`) and checked once, not two independent checks (the open-question-3 lesson).
+- [ ] 5. `decisions` record and the closed reason-code set; wired into the payment path so a refusal is recorded and a payment is not created. Fail-closed behaviour and its distinct codes (AC5). Log canary test (AC6).
+  - **Append-only from day one** (open question 5): no updates, no deletes, enforced by the package that owns the table. **No `prev_hash` or `seq` columns:** P5 adds the chain columns in its own migration, which is only meaningful because the rows underneath were never mutable.
+- [ ] 6. Wire the console's Decisions screen and detail drawer to the real gateway for this path only; update the prototype notice's positive list (AC9).
+- [ ] 7. `make demo`: the prompt-injected cart refused end to end (AC8). Record the first `make bench` figure for AC7.
+
+**Completing P2 (subtasks 8 onward).**
+- [ ] 8. Agent registry: registration and key storage, replacing the hard-coded key from subtask 2.
+- [ ] 9. Key rotation and the revocation list (AC10).
+- [ ] 10. Merchant identity binding (AC11, attack 4).
+- [ ] 11. Category scope in the intent mandate (AC12, attack 6).
+- [ ] 12. RFC 9421 HTTP Message Signatures on agent requests.
+- [ ] 13. AP2 adapter behind the internal interface, plus the shared adapter contract suite (AC13).
+- [ ] 14. Visa TAP adapter against the same contract (AC13).
+- [ ] 15. Attacks 1, 2, 4 and 6 as harness scripts, run in CI.
+- [ ] 16. `payments.mandate_id` becomes non-nullable; the OpenAPI file and the budget measurement are brought up to date.
+
+## Open questions
+- [x] 1. **Canonicalisation.** Our own canonical JSON, or JCS (RFC 8785)? JCS is specified and citable, which is worth something in a dissertation; our own is less code. Affects every signature in the phase, so decide before subtask 1.
+  - **Answer (Ivan, 2026-11-26): neither. The question is malformed; the answer removes the problem rather than choosing between its options.** Mandates are carried as **JWS with the payload as the exact received bytes**: base64url of the literal JSON, **verified before parsing**. Then there is nothing to canonicalise. Canonicalisation is only needed when a parsed object is signed and re-serialised, and that step produces the worst class of signature bug: two implementations disagreeing on number formatting, key order, Unicode escaping or duplicate keys, so a signature verifies intermittently depending on the data. **Verify over the bytes, then parse. Never re-serialise for verification.** P2's deliverables already name JWS, and AP2 v0.2 is SD-JWT, which is JWS-based, so this is also the interop-friendly path for subtask 13.
+  - **Consequence 1:** the subset check (subtask 4) compares two parsed mandates field by field. That is semantic comparison, not canonicalisation: don't reach for a canonical form to do it.
+  - **Consequence 2:** if a future adapter genuinely requires signing a parsed object, use RFC 8785 (JCS) then, because it is specified and has test vectors. Never hand-roll one.
+- [x] 2. **Key material in tests.** Fixed test vectors committed to the repository, or generated per run? Fixed vectors are reproducible and citable; generated ones can't accidentally become a real key. Recommend fixed, clearly marked, generated by a committed script.
+  - **Answer (Ivan, 2026-11-26): fixed test vectors, committed, generated by a committed script, marked unmistakably test-only.** Reproducible and citable, and a committed generator means nobody is tempted to paste in a real key.
+- [x] 3. **Nonce retention versus mandate expiry.** The nonce must outlive the mandate it protects or replay becomes possible in the gap. State the relationship as an inequality, not two independent constants — the lesson from the two 15 s values in SPEC-002/10a-ii-b.
+  - **Answer (Ivan, 2026-11-26): one derived constant, not two.** Nonce retention is **derived in code** as maximum mandate lifetime plus twice the clock-skew tolerance, with an assertion that it holds. Not two independent constants and a comment saying "keep these in step": that is the failure from the two 15-second values in SPEC-002/10a-ii-b, and here the consequence would be a replay window rather than a drifting comment.
+- [x] 4. **Mandate content and the Data Management Plan.** Mandates carry merchant names, item descriptions and amounts. Synthetic only (ADR-105), but the DMP and Ethics Answers should say so explicitly before this phase's data exists, as the source-IP line did.
+  - **Answer (Ivan, 2026-11-26): do the Data Management Plan edit in the same step as subtask 1, before any mandate data exists.** State synthetic-only explicitly in the DMP (mandates carry merchant names, item descriptions and amounts) and check Ethics Answers agrees, as was done for the source-IP line.
+- [x] 5. **Where the decision record goes at P5.** The plain `decisions` table here becomes the hash-chained audit in P5. Decide now whether P5 migrates this table or writes a new one, so subtask 5 doesn't design something P5 has to throw away.
+  - **Answer (Ivan, 2026-11-26): the one thing that cannot be retrofitted is immutability.** The `decisions` table is **append-only from day one**: no updates, no deletes, enforced by the package that owns it. **No unused `prev_hash` or `seq` columns now:** dead schema invites someone to fill it in wrongly. P5 adds the chain columns in its own migration, and it can only do that meaningfully if the rows underneath were never mutable. Recorded in subtask 5's note so P5 doesn't inherit a surprise.
+- [x] 6. **SPEC-002 stretch.** Subtasks 12 (Stripe) and 13 (OpenTelemetry) left P1 (Ivan, 2026-11-19, closing SPEC-002 Q6): Stripe is gated on SPEC-002 Q5 and Q10 and is now optional and late; OpenTelemetry lands immediately before P6, where its instrumentation is used. Confirm nothing in P2 depends on either.
+  - **Answer (Ivan, 2026-11-26): confirmed, nothing in P2 depends on Stripe or OpenTelemetry.** Both left P1 on 2026-11-19.
