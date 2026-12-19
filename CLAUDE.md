@@ -46,6 +46,16 @@ This is an assessed university project. The supervisor has agreed that AI tools 
 - No real payment credentials or personal data anywhere. Sandbox and synthetic only.
 - **No startup path may call anything capable of applying a migration;** startup may only *read* the schema version (`store.SchemaVersion`). Migrations run only through `make migrate` (`cmd/migrate`). A startup path that can migrate is how a deploy silently migrates production: this includes library calls with migration side effects (goose's `Provider.GetDBVersion` creates the version table and takes the migration lock), so check a library call's side effects before using it at startup.
 
+## Rules from P1 (exit review, 2026-11-26)
+Promoted from `VAULT/Workflow/Friction Log.md`; each recurred during SPEC-002.
+- **Mutation standard, not coverage.** Every new check gets a test that fails when the check is removed. A guard test for a known hazard is written before the code it guards.
+- **No silent guards.** A check that cannot run reports that it didn't run, never success. Before a new check, command or test target is trusted, run it once against a change it should catch and read its count: P1's false greens were a format hook that did nothing for two months, a scoped `vitest related` that ran 0 tests, integration tests that skipped without Docker, and cached results before `make test-cold`.
+- **Tests go through the decision's own path.** A test of a decision drives the code path the decision lives in, not a copy of its logic. A test of "not yet" first waits for evidence the check ran, or it proves only start-up order. Validating a numeric setting checks both ends.
+- **A decision about a pattern covers every instance.** Grep for all of them, not only the one that prompted it: every call site of a changed signature, and the repo-wide description of anything removed.
+- **Read the source before relying on it.** A library function a plan names is a candidate until its source is read; the plan cites the function that does the work (routing, migration side effects), not only where it is registered. The same for a CI action's inputs (its `action.yml` at the pinned version).
+- **Check state before acting on it.** Go steps: `export PATH=/usr/local/go/bin:$HOME/go/bin:$PATH` (prefixed, so no other `go` on the PATH wins over the toolchain ADR-116 pins), and `go version` agrees with `gateway/go.mod`. Database steps: `docker info` first (`open -a Docker`); if the dev stack is up, use a scratch database and leave the stack as found. Before recording or acting on a push or merge, `git fetch` and `git merge-base --is-ancestor <commit> origin/main`.
+- **Ticks follow evidence.** An AC is ticked (or the reason it isn't recorded) in the same `/wrap-up` that writes "ACn met"; a tick that waits on CI is pushed before the merge is invited.
+
 ## Performance budgets (the dissertation's cost claim)
 Signature 2 ms · mandate 3 ms · policy 4 ms · scoring 8 ms · decision+audit 5 ms · **total added p99 < 25 ms** at 200 rps. A change that breaks a budget is not done; measure with `make bench` before claiming otherwise.
 
