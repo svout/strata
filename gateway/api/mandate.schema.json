@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/svout/strata/gateway/api/mandate.schema.json",
   "title": "Strata internal mandate, version 1",
-  "description": "The JSON payload of a mandate JWS. The signature is over these bytes exactly as sent (ADR-130); signature verification is not yet implemented (SPEC-003 subtask 2). Payloads are at most 16384 bytes and nested at most 4 levels deep. Beyond what this schema states, the gateway's parser also rejects duplicate member names, case variants of a member name, null, the nil UUID, and a nonce whose unused trailing bits aren't zero. Amounts are integers in minor units.",
+  "description": "The JSON payload of a mandate JWS. The signature is over these bytes exactly as sent, and the gateway verifies it before it parses them (ADR-130). Payloads are at most 16384 bytes and nested at most 4 levels deep. Beyond what this schema states, the gateway's parser also rejects duplicate member names, case variants of a member name, null, the nil UUID, and a nonce whose unused trailing bits aren't zero. Amounts are integers in minor units.",
   "oneOf": [{"$ref": "#/$defs/Intent"}, {"$ref": "#/$defs/Cart"}],
   "$defs": {
     "Uuid": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "description": "Lowercase and hyphenated only."},

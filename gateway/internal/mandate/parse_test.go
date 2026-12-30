@@ -139,6 +139,11 @@ func TestParseCart_Rejects(t *testing.T) {
 		{name: "padded nonce", in: with(t, c, `"VEVTVC1PTkxZLWNhcnQwMA"`, `"VEVTVC1PTkxZLWNhcnQwMA=="`), want: ErrInvalidField, field: "nonce"},
 		{name: "nonce trailing bits", in: with(t, c, `"VEVTVC1PTkxZLWNhcnQwMA"`, `"VEVTVC1PTkxZLWNhcnQwMB"`), want: ErrInvalidField, field: "nonce"},
 		{name: "standard base64 nonce", in: with(t, c, `"VEVTVC1PTkxZLWNhcnQwMA"`, `"VEVTVC1PTkxZLWNhcnQw+A"`), want: ErrInvalidField, field: "nonce"},
+		// Strict base64 decoding skips CR and LF (TestBase64_StrictIgnoresNewlines),
+		// so without an alphabet check these would be second spellings of the
+		// same 16 bytes: a replay that re-spells its nonce (SPEC-003 review B1).
+		{name: "LF in nonce", in: with(t, c, `"VEVTVC1PTkxZLWNhcnQwMA"`, `"VEVTVC1PTkxZ\nLWNhcnQwMA"`), want: ErrInvalidField, field: "nonce"},
+		{name: "CRLF in nonce", in: with(t, c, `"VEVTVC1PTkxZLWNhcnQwMA"`, `"VEVTVC1PTkxZ\r\nLWNhcnQwMA"`), want: ErrInvalidField, field: "nonce"},
 		{name: "empty description", in: with(t, c, `"TEST-ONLY synthetic item, not a real product"`, `""`), want: ErrInvalidField, field: "description"},
 		{name: "zero quantity", in: with(t, c, `"quantity":2`, `"quantity":0`), want: ErrInvalidField, field: "quantity"},
 		{name: "negative unit_amount", in: with(t, c, `"unit_amount":999`, `"unit_amount":-999`), want: ErrInvalidField, field: "unit_amount"},
@@ -201,6 +206,7 @@ func TestParseIntent_Rejects(t *testing.T) {
 		{name: "upper-case payee", in: with(t, in, payees, `["7E570000-0000-4000-8000-00000000D001"]`), want: ErrMalformed},
 		{name: "expiry not after issue", in: with(t, in, `"expires_at":1795003600`, `"expires_at":1795000000`), want: ErrInvalidField, field: "expires_at"},
 		{name: "bad nonce", in: with(t, in, `"VEVTVC1PTkxZLWludGVudA"`, `"not a nonce"`), want: ErrInvalidField, field: "nonce"},
+		{name: "LF in nonce", in: with(t, in, `"VEVTVC1PTkxZLWludGVudA"`, `"VEVTVC1PTkxZ\nLWludGVudA"`), want: ErrInvalidField, field: "nonce"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

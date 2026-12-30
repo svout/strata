@@ -48,6 +48,22 @@ var (
 	ErrInvalidField = errors.New("mandate: invalid field")
 )
 
+// Verification errors: the JWS's shape and header could be read, but its
+// signature did not establish authority. The payload was not examined: it
+// is decoded only after the signature verifies (TestVerify_BeforeParse), so
+// these errors say nothing about whether it would have parsed. They are kept
+// apart from the parse errors above, so "we could not read it"
+// is never reported as "it was not authorised", or the other way round
+// (SPEC-003 AC3; TestVerify_MalformedAndUnauthorisedDistinct). Mapping them
+// to reason codes is SPEC-003 subtask 5.
+var (
+	// ErrBadSignature: the signature is absent, does not decode, is the
+	// wrong length, or does not verify under the key the header names.
+	ErrBadSignature = errors.New("mandate: signature not valid")
+	// ErrUnknownKey: the header's kid names no key this verifier holds.
+	ErrUnknownKey = errors.New("mandate: unknown signing key")
+)
+
 // FieldError reports which member failed validation. Field is a member name
 // from this package's own schema, never taken from the input.
 type FieldError struct{ Field string }

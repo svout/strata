@@ -90,9 +90,11 @@ test-cold: ## Run every test with the Go test cache off (the gate: /verify and C
 # settings), so the printed SHA is what ran. Uncontended runs at full
 # settings (the numbers P6 cites); the two k-sweeps (contended: duplicates of
 # one key; concurrent-settled: distinct keys) at reduced ones (they measure
-# shape). Output is also saved to bench-<sha>.txt for benchstat.
-bench_go = (cd gateway && GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -run '^$$' -timeout 60m $(1) ./internal/payments)
-bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps); needs Docker
+# shape). Then mandate verification (SPEC-003 AC7: ns/op plus p50/p99/max;
+# needs no Docker). Output is also saved to bench-<sha>.txt for benchstat.
+# bench_go takes the bench flags, then the package.
+bench_go = (cd gateway && GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -run '^$$' -timeout 60m $(1) $(2))
+bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps) and mandate verification; needs Docker
 	@docker info >/dev/null 2>&1 || { echo "Docker is not running: start Docker Desktop" >&2; exit 1; }
 	@if [ -n "$$(git status --porcelain -- gateway Makefile)" ]; then echo "bench: gateway/ or Makefile has uncommitted changes; commit first so the SHA matches" >&2; exit 1; fi
 	@out=bench-$$(git rev-parse --short HEAD).txt; { \
@@ -102,10 +104,11 @@ bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/inter
 	  if command -v sysctl >/dev/null; then echo "machine: $$(sysctl -n hw.model 2>/dev/null), $$(sysctl -n machdep.cpu.brand_string 2>/dev/null), $$(sysctl -n hw.ncpu 2>/dev/null) cores, $$(( $$(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB"; fi; \
 	  echo "docker: $$(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} B, server {{.ServerVersion}}')"; \
 	  echo "go: $$(cd gateway && GOTOOLCHAIN=$(GO_TOOLCHAIN) go version)"; \
-	  $(call bench_go,-bench '^BenchmarkCreatePayment$$' -benchtime 2000x -count 5); \
-	  $(call bench_go,-bench '^BenchmarkCreatePaymentSettled$$' -benchtime 2000x -count 5); \
-	  $(call bench_go,-bench '^BenchmarkCreatePaymentContended$$' -benchtime 200x -count 3); \
-	  $(call bench_go,-bench '^BenchmarkCreatePaymentConcurrentSettled$$' -benchtime 200x -count 3); \
+	  $(call bench_go,-bench '^BenchmarkCreatePayment$$' -benchtime 2000x -count 5,./internal/payments); \
+	  $(call bench_go,-bench '^BenchmarkCreatePaymentSettled$$' -benchtime 2000x -count 5,./internal/payments); \
+	  $(call bench_go,-bench '^BenchmarkCreatePaymentContended$$' -benchtime 200x -count 3,./internal/payments); \
+	  $(call bench_go,-bench '^BenchmarkCreatePaymentConcurrentSettled$$' -benchtime 200x -count 3,./internal/payments); \
+	  $(call bench_go,-bench '^BenchmarkVerifyCart$$' -count 5,./internal/mandate); \
 	} 2>&1 | tee "$$out"; echo "saved $$out"
 
 dev: ## Start the local stack (gateway, PostgreSQL 16, Redis 7) and wait until /readyz is 200
