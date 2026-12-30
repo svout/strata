@@ -1,1 +1,2 @@
 gateway/internal/mandate/testdata/*.json -text
+gateway/internal/mandate/testdata/*.jws -text

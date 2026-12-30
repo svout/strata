@@ -3,7 +3,6 @@ package mandate
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -48,8 +47,9 @@ func unmarshalID(data []byte, id *uuid.UUID) error {
 
 // parseIntent and parseCart turn a mandate's payload bytes into its parsed
 // form. They are unexported on purpose: the bytes must be verified first
-// (ADR-130), and the only way to reach them will be SPEC-003 subtask 2's
-// verification, which parses after it verifies.
+// (ADR-130). VerifyIntent and VerifyCart call them after they verify
+// (TestVerify_BeforeParse), and are the only exported way to reach them
+// (TestExportedAPI_OnlyVerifyParses).
 func parseIntent(payload []byte) (Intent, error) {
 	var m Intent
 	if err := decode(payload, TypeIntent, &m); err != nil {
@@ -249,10 +249,15 @@ func validPayees(ps []uuid.UUID) bool {
 // nonceBytes is the nonce's decoded length: 128 bits.
 const nonceBytes = 16
 
-// validNonce accepts exactly nonceBytes bytes in unpadded base64url. Strict
-// decoding rejects non-zero trailing bits, so each nonce has one spelling.
+// validNonce accepts exactly nonceBytes bytes in unpadded base64url, so each
+// nonce has one spelling: b64 rejects non-zero trailing bits, and the
+// alphabet check rejects the CR and LF that b64 would skip
+// (TestParseCart_Rejects "LF in nonce").
 func validNonce(n string) bool {
-	b, err := base64.RawURLEncoding.Strict().DecodeString(n)
+	if !base64URLAlphabet([]byte(n)) {
+		return false
+	}
+	b, err := b64.DecodeString(n)
 	return err == nil && len(b) == nonceBytes
 }
 

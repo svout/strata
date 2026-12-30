@@ -1,6 +1,8 @@
 package mandate
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"encoding/json/v2"
 	"testing"
 )
@@ -110,5 +112,75 @@ func TestJSONv2_NullIsZero(t *testing.T) {
 	p := probe{N: 7, S: "x"}
 	if err := json.Unmarshal([]byte(`{"n":null,"s":null}`), &p, strict); err != nil || p.N != 0 || p.S != "" {
 		t.Fatalf("null: err=%v, got %+v; prescan's comment says v2 zeroes it", err, p)
+	}
+}
+
+// encoding/base64 and crypto/ed25519 are trusted the same way by the JWS
+// check (verify.go). Each test pins one property relied on, or the hazard a
+// check exists for.
+
+// The hazard base64URLAlphabet guards: Strict decoding still skips CR and LF
+// (encoding/base64's Decode doc). If this turns red, Go now refuses them and
+// verify.go's comment on b64 should say so; the alphabet check stays.
+func TestBase64_StrictIgnoresNewlines(t *testing.T) {
+	t.Parallel()
+	got, err := b64.DecodeString("QUJD\nREVG\r")
+	if err != nil || string(got) != "ABCDEF" {
+		t.Fatalf("got %q, %v: Strict no longer skips CR/LF", got, err)
+	}
+}
+
+func TestBase64_RawRejectsPadding(t *testing.T) {
+	t.Parallel()
+	if _, err := b64.DecodeString("QQ=="); err == nil {
+		t.Fatal("padded input accepted")
+	}
+	if _, err := b64.DecodeString("QQ"); err != nil {
+		t.Fatalf("unpadded input refused: %v", err)
+	}
+}
+
+func TestBase64_StrictRejectsNonZeroTrailingBits(t *testing.T) {
+	t.Parallel()
+	// "QR" and "QQ" decode to the same byte non-strictly; R sets an unused bit.
+	if _, err := b64.DecodeString("QR"); err == nil {
+		t.Fatal("non-zero trailing bits accepted")
+	}
+}
+
+// The committed vectors are regenerated and compared byte for byte
+// (TestVectors_Regenerate), which needs deterministic signing (RFC 8032).
+func TestEd25519_SignIsDeterministic(t *testing.T) {
+	t.Parallel()
+	msg := []byte("TEST-ONLY")
+	if !bytes.Equal(ed25519.Sign(testPriv, msg), ed25519.Sign(testPriv, msg)) {
+		t.Fatal("two signatures of one message differ")
+	}
+}
+
+// The reason NewVerifier checks the key's length: ed25519.Verify panics on a
+// public key of the wrong length rather than returning false.
+func TestEd25519_VerifyPanicsOnShortPublicKey(t *testing.T) {
+	t.Parallel()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("no panic: NewVerifier's comment on why it checks the length is out of date")
+		}
+	}()
+	ed25519.Verify(make([]byte, 31), []byte("m"), make([]byte, ed25519.SignatureSize))
+}
+
+// verify relies on ed25519.Verify to refuse a signature that isn't exactly
+// SignatureSize bytes, including an empty one, rather than checking the
+// length itself.
+func TestEd25519_VerifyRejectsWrongLengthSignature(t *testing.T) {
+	t.Parallel()
+	pub := testPriv.Public().(ed25519.PublicKey)
+	msg := []byte("TEST-ONLY")
+	sig := ed25519.Sign(testPriv, msg)
+	for _, bad := range [][]byte{nil, sig[:ed25519.SignatureSize-1], append(bytes.Clone(sig), 0)} {
+		if ed25519.Verify(pub, msg, bad) {
+			t.Fatalf("signature of %d bytes accepted", len(bad))
+		}
 	}
 }

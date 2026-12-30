@@ -8,17 +8,30 @@
 // the mandate's JSON exactly as the signer wrote it. The signature covers
 // those payload bytes as received. The rule is that they are verified before
 // they are parsed, and never re-serialised for verification, so there is no
-// canonical form and nothing to canonicalise. Verification arrives in
-// SPEC-003 subtask 2; until then the parsers are unexported, so nothing
-// outside the package can parse a payload at all. A mandate's digest is the
-// SHA-256 of the same received bytes; a cart's intent_digest is its intent's
-// digest, which commits the cart to one exact signed intent.
+// canonical form and nothing to canonicalise. Verifier.VerifyIntent and
+// VerifyCart are the package's only exported functions that produce an
+// Intent or Cart from bytes (TestExportedAPI_OnlyVerifyParses), and they
+// parse only a payload whose signature has verified (TestVerify_BeforeParse).
+// The types themselves are plain structs: code that decodes bytes into them
+// itself, with encoding/json, bypasses verification, so nothing outside this
+// package may. A mandate's digest is the
+// SHA-256 of the same received bytes (Signed.Digest); a cart's intent_digest
+// is its intent's digest, which commits the cart to one exact signed intent.
 //
-// The header is pinned (enforced from SPEC-003 subtask 2): alg must be
-// exactly "EdDSA" (Ed25519), so a missing alg, "none" or any other value is
-// rejected; kid is required; crit is rejected, as is any member other than
-// alg, kid and typ. EdDSA-only is revisited at SPEC-003 subtask 13, since AP2
-// uses ES256 (ADR-130 §3, ADR-109).
+// The header is pinned: alg must be exactly "EdDSA" (Ed25519), so a missing
+// alg, "none" or any other value is rejected; kid is required, 1 to 64 bytes
+// of [A-Za-z0-9._-]; typ is optional but, if present, must be "mandate+jws";
+// crit is rejected, as is any member other than alg, kid and typ
+// (TestVerify_HeaderRules). EdDSA-only is revisited at SPEC-003 subtask 13,
+// since AP2 uses ES256 (ADR-130 §3, ADR-109).
+//
+// # Errors
+//
+// A JWS that can't be read (ErrTooLarge, ErrMalformed, and the parse errors
+// for a verified payload) and one that isn't authorised (ErrBadSignature,
+// ErrUnknownKey) get distinct errors, so "we could not parse it" is never
+// reported as "it was not authorised" (SPEC-003 AC3). A header that breaks
+// the rules above is ErrMalformed, whatever it was signed with.
 //
 // # Parsing
 //

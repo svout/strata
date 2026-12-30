@@ -1,0 +1,6 @@
+{
+  "note": "TEST-ONLY public key. The private key is derived in the tests as Ed25519 from seed SHA-256(seed_label). Never use outside tests.",
+  "kid": "test-only-key-1",
+  "seed_label": "TEST-ONLY strata mandate key 1",
+  "public_key_hex": "03bfb3e073cead7656bc23787f53b01acaa9ff0deca7dd6f96a021d766675933"
+}
