@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // SPEC-003 subtask 2: Ed25519 verification over the received payload bytes,
@@ -36,6 +38,11 @@ const (
 	testSeedLabel = "TEST-ONLY strata mandate key 1"
 	testHeader    = `{"alg":"EdDSA","kid":"` + testKid + `","typ":"mandate+jws"}`
 )
+
+// testAgent owns testKid's key. It is cart.json's and intent.json's
+// agent_id, so the committed vectors are consistent; tests that need the
+// payload and the key record to disagree change the payload.
+var testAgent = uuid.MustParse("7e570000-0000-4000-8000-00000000c001")
 
 var (
 	testPriv  = keyFromLabel(testSeedLabel)
@@ -58,7 +65,7 @@ func sign(priv ed25519.PrivateKey, header string, payload []byte) []byte {
 
 func testVerifier(t testing.TB) *Verifier {
 	t.Helper()
-	v, err := NewVerifier(testKid, testPriv.Public().(ed25519.PublicKey))
+	v, err := NewVerifier(testKid, testPriv.Public().(ed25519.PublicKey), testAgent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,6 +265,38 @@ func signedSegments(t testing.TB, h, p string) []byte {
 	return []byte(in + "." + enc(ed25519.Sign(testPriv, []byte(in))))
 }
 
+// Signed().AgentID is the key record's owner, not the payload's agent_id:
+// a cart and an intent whose agent_id names someone else still report the
+// key's owner (SPEC-003 3b; Ivan, 2026-12-31). With one hard-coded key the two
+// agree in every committed vector, which is why this test changes the
+// payload: otherwise reading agent_id would pass unnoticed until subtask 8.
+func TestVerify_AgentFromKeyNotPayload(t *testing.T) {
+	t.Parallel()
+	v := testVerifier(t)
+	other := "7e570000-0000-4000-8000-00000000c999"
+	swap := func(name string) []byte {
+		b := bytes.Replace(vector(t, name), []byte(testAgent.String()), []byte(other), 1)
+		if bytes.Equal(b, vector(t, name)) {
+			t.Fatalf("%s: agent_id not found to replace", name)
+		}
+		return sign(testPriv, testHeader, b)
+	}
+	c, err := v.VerifyCart(swap("cart.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := v.VerifyIntent(swap("intent.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AgentID().String() != other || in.AgentID().String() != other {
+		t.Fatal("the payload's agent_id was not replaced: the test checks nothing")
+	}
+	if c.Signed().AgentID != testAgent || in.Signed().AgentID != testAgent {
+		t.Fatalf("Signed().AgentID = %s / %s, want the key's owner %s", c.Signed().AgentID, in.Signed().AgentID, testAgent)
+	}
+}
+
 // The zero Verifier holds no key, so it refuses a validly signed mandate.
 func TestVerify_ZeroVerifierRejects(t *testing.T) {
 	t.Parallel()
@@ -348,7 +387,7 @@ func TestVerify_HeaderRules(t *testing.T) {
 func TestHeader_LongestPlainFits(t *testing.T) {
 	t.Parallel()
 	kid := strings.Repeat("k", maxKidBytes)
-	v, err := NewVerifier(kid, testPriv.Public().(ed25519.PublicKey))
+	v, err := NewVerifier(kid, testPriv.Public().(ed25519.PublicKey), testAgent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,17 +404,19 @@ func TestNewVerifier_Rejects(t *testing.T) {
 	t.Parallel()
 	pub := testPriv.Public().(ed25519.PublicKey)
 	for name, tc := range map[string]struct {
-		kid string
-		pub ed25519.PublicKey
+		kid   string
+		pub   ed25519.PublicKey
+		agent uuid.UUID
 	}{
-		"empty kid":      {"", pub},
-		"kid 65 bytes":   {strings.Repeat("k", maxKidBytes+1), pub},
-		"kid with space": {"a b", pub},
-		"nil key":        {testKid, nil},
-		"short key":      {testKid, pub[:31]},
-		"long key":       {testKid, append(bytes.Clone(pub), 0)},
+		"empty kid":      {"", pub, testAgent},
+		"kid 65 bytes":   {strings.Repeat("k", maxKidBytes+1), pub, testAgent},
+		"kid with space": {"a b", pub, testAgent},
+		"nil key":        {testKid, nil, testAgent},
+		"short key":      {testKid, pub[:31], testAgent},
+		"long key":       {testKid, append(bytes.Clone(pub), 0), testAgent},
+		"no agent":       {testKid, pub, uuid.Nil},
 	} {
-		if v, err := NewVerifier(tc.kid, tc.pub); err == nil || v != nil {
+		if v, err := NewVerifier(tc.kid, tc.pub, tc.agent); err == nil || v != nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
