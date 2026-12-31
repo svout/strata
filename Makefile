@@ -3,6 +3,13 @@
 # green while services are scaffolded one by one; real failures still fail.
 
 SHELL := bash
+# .SHELLFLAGS is not the protection it looks like. It needs GNU Make 3.82;
+# macOS ships 3.81, which ignores it, so locally every recipe runs as plain
+# `bash -c` (no -e, -u or pipefail) while CI's Make 4 applies it. The
+# permissive environment is the local one, where you form your belief about
+# what a recipe does. Recipes must not rely on it: a recipe whose failure
+# handling matters sets its own flags (bench does). Rolling that out to the
+# other recipes is its own step (Ivan, 2026-12-31, SPEC-003 5a).
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
@@ -91,26 +98,52 @@ test-cold: ## Run every test with the Go test cache off (the gate: /verify and C
 # settings (the numbers P6 cites); the two k-sweeps (contended: duplicates of
 # one key; concurrent-settled: distinct keys) at reduced ones (they measure
 # shape). Then mandate verification (SPEC-003 AC7: ns/op plus p50/p99/max;
-# needs no Docker). Output is also saved to bench-<sha>.txt for benchstat.
-# bench_go takes the bench flags, then the package.
-bench_go = (cd gateway && GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -run '^$$' -timeout 60m $(1) $(2))
-bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps) and mandate verification and freshness; needs Docker
+# needs no Docker), the cart freshness check (Redis) and the decision insert
+# (PostgreSQL; SPEC-003 5a). Output is also saved to bench-<sha>.txt for
+# benchstat. bench_go takes the bench flags, then the package.
+#
+# STRATA_REQUIRE_DOCKER=1, as in test-cold: a benchmark whose testutil
+# container is unreachable would otherwise skip and print no figure for
+# itself. It must fail instead (Ivan, 2026-12-31: the silent-guard shape).
+# Don't remove it to "tidy" the line.
+#
+# Failure handling. bench is not a CI target, so this gates no merge: it is
+# about whether the recorded figures can be trusted, including the ones the
+# dissertation quotes (P6). A failed benchmark makes `make bench` exit
+# non-zero, and the remaining benchmarks still run, so one run gives the
+# whole figure file rather than a partial one. Don't "simplify" this to &&.
+#
+# How: bench_run appends each call to the file on its own (tee -a) and
+# records a failure in rc. Nothing wraps all the calls in one pipe, because
+# rc set inside a piped group is set in a subshell and lost. pipefail is set
+# in the recipe, not taken from .SHELLFLAGS (see the top of this file), so
+# `go test | tee` reports go's status rather than tee's.
+# scripts/test_make_recipes.py runs this recipe with a failing benchmark and
+# checks both halves: the exit status, and that later benchmarks still ran.
+bench_go = (cd gateway && STRATA_REQUIRE_DOCKER=1 GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -run '^$$' -timeout 60m $(1) $(2))
+bench_run = { $(call bench_go,$(1),$(2)) 2>&1 | tee -a "$$out"; } || rc=1
+bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps), mandate verification and freshness, and the decision insert; needs Docker
 	@docker info >/dev/null 2>&1 || { echo "Docker is not running: start Docker Desktop" >&2; exit 1; }
 	@if [ -n "$$(git status --porcelain -- gateway Makefile)" ]; then echo "bench: gateway/ or Makefile has uncommitted changes; commit first so the SHA matches" >&2; exit 1; fi
-	@out=bench-$$(git rev-parse --short HEAD).txt; { \
+	@set -o pipefail; out=bench-$$(git rev-parse --short HEAD).txt; rc=0; : > "$$out"; \
+	{ \
 	  echo "commit: $$(git rev-parse HEAD)"; \
 	  echo "date: $$(date -u +%Y-%m-%dT%H:%M:%SZ)"; \
 	  echo "host: $$(uname -srm)"; \
 	  if command -v sysctl >/dev/null; then echo "machine: $$(sysctl -n hw.model 2>/dev/null), $$(sysctl -n machdep.cpu.brand_string 2>/dev/null), $$(sysctl -n hw.ncpu 2>/dev/null) cores, $$(( $$(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GiB"; fi; \
 	  echo "docker: $$(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} B, server {{.ServerVersion}}')"; \
 	  echo "go: $$(cd gateway && GOTOOLCHAIN=$(GO_TOOLCHAIN) go version)"; \
-	  $(call bench_go,-bench '^BenchmarkCreatePayment$$' -benchtime 2000x -count 5,./internal/payments); \
-	  $(call bench_go,-bench '^BenchmarkCreatePaymentSettled$$' -benchtime 2000x -count 5,./internal/payments); \
-	  $(call bench_go,-bench '^BenchmarkCreatePaymentContended$$' -benchtime 200x -count 3,./internal/payments); \
-	  $(call bench_go,-bench '^BenchmarkCreatePaymentConcurrentSettled$$' -benchtime 200x -count 3,./internal/payments); \
-	  $(call bench_go,-bench '^BenchmarkVerifyCart$$' -count 5,./internal/mandate); \
-	  $(call bench_go,-bench '^BenchmarkCheckCart$$' -benchtime 2000x -count 5,./internal/mandate); \
-	} 2>&1 | tee "$$out"; echo "saved $$out"
+	} 2>&1 | tee -a "$$out"; \
+	$(call bench_run,-bench '^BenchmarkCreatePayment$$' -benchtime 2000x -count 5,./internal/payments); \
+	$(call bench_run,-bench '^BenchmarkCreatePaymentSettled$$' -benchtime 2000x -count 5,./internal/payments); \
+	$(call bench_run,-bench '^BenchmarkCreatePaymentContended$$' -benchtime 200x -count 3,./internal/payments); \
+	$(call bench_run,-bench '^BenchmarkCreatePaymentConcurrentSettled$$' -benchtime 200x -count 3,./internal/payments); \
+	$(call bench_run,-bench '^BenchmarkVerifyCart$$' -count 5,./internal/mandate); \
+	$(call bench_run,-bench '^BenchmarkCheckCart$$' -benchtime 2000x -count 5,./internal/mandate); \
+	$(call bench_run,-bench '^BenchmarkInsert$$' -benchtime 2000x -count 5,./internal/decision); \
+	echo "saved $$out"; \
+	if [ "$$rc" -ne 0 ]; then echo "bench: at least one benchmark failed; its FAIL is in $$out" >&2; fi; \
+	exit "$$rc"
 
 dev: ## Start the local stack (gateway, PostgreSQL 16, Redis 7) and wait until /readyz is 200
 	@docker info >/dev/null 2>&1 || { echo "Docker is not running: start Docker Desktop" >&2; exit 1; }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -70,7 +69,7 @@ func BenchmarkCreatePayment(b *testing.B) {
 				lat = append(lat, time.Since(start))
 			}
 			r.finish(b, r.created) // one payment per 201: every key is new
-			reportLatency(b, "", lat)
+			testutil.ReportLatency(b, "", lat)
 		})
 	}
 }
@@ -107,7 +106,7 @@ func BenchmarkCreatePaymentSettled(b *testing.B) {
 					lat = append(lat, time.Since(start))
 				}
 				r.finish(b, r.created)
-				reportLatency(b, "", lat)
+				testutil.ReportLatency(b, "", lat)
 			})
 		}
 	}
@@ -133,8 +132,8 @@ func BenchmarkCreatePaymentContended(b *testing.B) {
 					batchLat = append(batchLat, time.Since(start))
 				}
 				r.finish(b, len(batchLat)+1) // exactly one payment per batch, warm-up included
-				reportLatency(b, "batch-", batchLat)
-				reportLatency(b, "req-", reqLat)
+				testutil.ReportLatency(b, "batch-", batchLat)
+				testutil.ReportLatency(b, "req-", reqLat)
 			})
 		}
 	}
@@ -183,8 +182,8 @@ func BenchmarkCreatePaymentConcurrentSettled(b *testing.B) {
 					batchLat = append(batchLat, time.Since(start))
 				}
 				r.finish(b, (len(batchLat)+1)*k) // k payments per batch, warm-up included
-				reportLatency(b, "batch-", batchLat)
-				reportLatency(b, "req-", reqLat)
+				testutil.ReportLatency(b, "batch-", batchLat)
+				testutil.ReportLatency(b, "req-", reqLat)
 			})
 		}
 	}
@@ -266,8 +265,8 @@ func BenchmarkCreatePaymentConcurrentKeys(b *testing.B) {
 				}
 				stop() // the sampler's commits must stop before finish reads pg_stat_database
 				r.finish(b, (len(batchLat)+1)*k)
-				reportLatency(b, "batch-", batchLat)
-				reportLatency(b, "req-", reqLat)
+				testutil.ReportLatency(b, "batch-", batchLat)
+				testutil.ReportLatency(b, "req-", reqLat)
 			})
 		}
 	}
@@ -586,18 +585,4 @@ func settledCounters(b *testing.B, pool *pgxpool.Pool, name string) [2]int64 {
 		prev = cur
 	}
 	return prev
-}
-
-// reportLatency reports the nearest-rank p50, p99 and max of lat in ms, with
-// prefix on the unit (e.g. "batch-p50-ms").
-func reportLatency(b *testing.B, prefix string, lat []time.Duration) {
-	b.Helper()
-	slices.Sort(lat)
-	at := func(p float64) float64 {
-		i := max(int(math.Ceil(p*float64(len(lat))))-1, 0)
-		return float64(lat[i]) / float64(time.Millisecond)
-	}
-	b.ReportMetric(at(0.50), prefix+"p50-ms")
-	b.ReportMetric(at(0.99), prefix+"p99-ms")
-	b.ReportMetric(at(1), prefix+"max-ms")
 }

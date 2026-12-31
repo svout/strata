@@ -13,7 +13,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"math"
 	"os"
 	"slices"
 	"strings"
@@ -21,6 +20,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/svout/strata/gateway/internal/testutil"
 )
 
 // SPEC-003 subtask 2: Ed25519 verification over the received payload bytes,
@@ -625,24 +626,9 @@ func BenchmarkVerifyCart(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			reportLatency(b, "", lat)
+			testutil.ReportLatency(b, "", lat)
 		})
 	}
-}
-
-// reportLatency reports the p50, p99 and max of lat in milliseconds. A copy
-// of payments/bench_test.go's (the second; a third moves it into testutil,
-// Registry Test fixtures note).
-func reportLatency(b *testing.B, prefix string, lat []time.Duration) {
-	b.Helper()
-	slices.Sort(lat)
-	at := func(p float64) float64 {
-		i := max(int(math.Ceil(p*float64(len(lat))))-1, 0)
-		return float64(lat[i]) / float64(time.Millisecond)
-	}
-	b.ReportMetric(at(0.50), prefix+"p50-ms")
-	b.ReportMetric(at(0.99), prefix+"p99-ms")
-	b.ReportMetric(at(1), prefix+"max-ms")
 }
 
 // The package exports no way to turn bytes into a mandate other than
