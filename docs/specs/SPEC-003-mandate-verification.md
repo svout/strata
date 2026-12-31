@@ -19,7 +19,7 @@ adr:
   - ADR-130
 created: 2026-11-20
 ---
-<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: 2fb7a49928d41217bb9a0f078fda79f5f709836f7efc2ee8ab15275fad0830c8 | content-sha256: f4ce8322f8448c51600b14c622ed02d261874ef4e69d235c701b48f3012d1495 -->
+<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: 6a15b5b4ad979592a4112023bd74b7bff44f5e25fce3d85fd3dc61bcd5b4cdf2 | content-sha256: ac2875aca76fda50a3ba5853c175416f37dde01a0ffd96c386ed14f62b5e3dee -->
 
 # SPEC-003 Mandate Verification
 
@@ -195,6 +195,12 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
       - Run subtask 4's subset and binding checks **before** `checkCart`, or a cart they refuse uses up its nonce.
       - Map `ErrReplayed`, `ErrNonceStoreUnavailable` and a ctx error to distinct outcomes.
       - Wire one shared client (`ContextTimeoutEnabled`) into `NewRedisNonces`.
+    - **Found in CI after merge (2026-12-31, on subtask 4's PR): a burst sheds as unavailable.** `TestCheckCart_ConcurrentClaimOnce` failed in CI: 1 accepted, 15 replays, 16 `ErrNonceStoreUnavailable`. Locally it had never failed.
+      - **Ivan's hypothesis, disproved:** pool waiting. The runner (16 GB, so GitHub's 4-vCPU Linux runner) gives go-redis a default pool of 10 × 4 = 40, larger than the 32 claims. A pool pinned to 4 didn't reproduce it locally either: round trips are sub-millisecond.
+      - **Cause:** each test gets a fresh client with no connections, and Redis had become ready a second before. Each of the 32 claims dialed a new connection inside `Claim`'s 50 ms. go-redis dials on a background context but the caller waits only until its own deadline (`internal/pool/pool.go` `queuedNewConn`, v9.22.0), and the new connection's handshake runs on the caller's context.
+      - **Confirmed locally:** with a dialer slowed to 60 ms, a cold pool sheds all 32 and a warmed pool sheds none. Inferred, not measured: CI's actual dial times.
+      - **Fix (Ivan):** the test is split. `TestCheckCart_ConcurrentClaimOnce` warms a pool of 64 first (checked) and keeps the strict 1 + 31. The new `TestCheckCart_BurstShedsAsUnavailable` pins the shedding on purpose, for a cold dial and for pool waiting (pool 4, 10 ms per command): at most one accepted, every other a replay or unavailable, at least one unavailable. The 50 ms budget is unchanged: it exists so a stalled Redis can't eat the request deadline. Mutants red: fail open; unavailable reported as replay; a warm loop opening fewer connections than it checks for.
+      - **Production consequence, a capacity characteristic, not a bug:** a burst that needs new connections (gateway start, or after go-redis closes connections idle for 30 min) or more connections than the pool has gets claims refused as unavailable. The path fails closed, so legitimate payments are refused. The rule is now in `gateway/CLAUDE.md`, with the 10b-i instance; the decision is subtask 5's; P6 measures it.
 - [x] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
   - **Semantic comparison of two parsed mandates, field by field, not canonicalisation** (open question 1, consequence 1).
   - **Binding checks (Ivan, 2026-11-26; ADR-130).** `intent_digest` binds the cart to the exact signed intent bytes, so a cart can't be paired with a different version of its intent. But the digest binds **content, not the actor**: a cart signed by agent B could reference agent A's intent by digest. So this step also checks, each with its own reason code and a test that fails when the check is removed:
@@ -232,6 +238,14 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
   - **⚠ For subtask 5:** run verify → `checkIntent` → `checkChain` → `checkCart`, the claim last, so a cart the chain refuses never uses up its nonce. Map each chain sentinel to its own reason code.
 - [ ] 5. `decisions` record and the closed reason-code set; wired into the payment path so a refusal is recorded and a payment is not created. Fail-closed behaviour and its distinct codes (AC5). Log canary test (AC6).
   - **Order (from 3b and 4, Ivan, 2026-12-31):** verify → `checkIntent` → `checkChain` → `checkCart`. The nonce claim is last, so a cart refused by any earlier check never uses up its nonce. Each of `checkChain`'s seven sentinels gets its own reason code (AC1).
+  - **Decide the nonce store, not a mitigation (Ivan, 2026-12-31, after 3b's CI finding).** The fail-closed nonce check makes Redis load-bearing for payment availability: Redis down or slow now means payments refused. That reverses P1's choice in ADR-119, where the lock fails open because PostgreSQL holds the guarantee. It is defensible for an authorisation check (a nonce that can't be checked is a replay that can't be ruled out), but it is an architectural change (ADR-130 consequence). Elsewhere PostgreSQL holds the guarantees (ADR-118, ADR-120, ADR-123) and Redis, where it appears, is an optimisation (ADR-119). The nonce store breaks that pattern by making Redis the only guarantee for an authorisation property. This subtask is where the nonce check meets the payment transaction, so the question can be answered here.
+    - **Option to weigh: claim the nonce as a row in the payment's SERIALIZABLE transaction,** with a unique constraint on (agent, nonce), as `idem` does for idempotency keys. If it works, in one move it:
+      - makes a refused cart roll back its claim, which dissolves 3b decision 6's burned-nonce cost;
+      - removes the per-call-budget exposure, because there is no separate store call;
+      - removes the per-call token and lost-reply handling built at 3b;
+      - puts the guarantee where every other guarantee in the system lives.
+    - **Its costs:** expiry needs a sweep, not a TTL; 3b's `RedisNonces` becomes a fast path or goes away; the claim's cost moves into the payment transaction (measure it against the budgets).
+    - **If Redis stays the store, the targeted mitigation for 3b's finding is `MinIdleConns`** (connections opened ahead, so no claim dials inside its budget). **An ADR-127-style concurrency bound does not fix it:** the problem is that each call must dial, not that too many calls run at once. Four bounded calls on a cold pool still make four dials inside four budgets. The bound addresses only the pool-wait half.
   - **Outside consumers get a post-check type, not a bare `Verified*`** (Ivan, 2026-12-31, at 3a): decide the mechanism here, and whether `VerifiedIntent`/`VerifiedCart` stay exported (see 3a's ⚠).
   - **Append-only from day one** (open question 5): no updates, no deletes, enforced by the package that owns the table. **No `prev_hash` or `seq` columns:** P5 adds the chain columns in its own migration, which is only meaningful because the rows underneath were never mutable.
 - [ ] 6. Wire the console's Decisions screen and detail drawer to the real gateway for this path only; update the prototype notice's positive list (AC9).
