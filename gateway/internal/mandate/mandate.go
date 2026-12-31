@@ -91,6 +91,32 @@ var (
 	ErrNonceStoreUnavailable = errors.New("mandate: nonce store unavailable")
 )
 
+// Chain errors (chain.go): both mandates verified, but the cart may not be
+// executed under this intent (SPEC-003 AC1). Each names the field that
+// failed and never its value. checkChain's comment explains why these are
+// sentinels and not a type that carries the value.
+var (
+	// ErrIntentDigestMismatch: the cart's intent_digest is not this intent's
+	// payload digest, so the cart did not commit to this intent.
+	ErrIntentDigestMismatch = errors.New("mandate: intent_digest does not match the intent")
+	// ErrAgentNotAuthorised: the cart's signing key belongs to an agent other
+	// than the intent's agent_id.
+	ErrAgentNotAuthorised = errors.New("mandate: cart signer is not the intent's agent_id")
+	// ErrCartAgentMismatch: the cart's agent_id is not the agent that owns
+	// its signing key.
+	ErrCartAgentMismatch = errors.New("mandate: cart agent_id does not match its signer")
+	// ErrCurrencyMismatch: the cart's currency differs from the intent's.
+	ErrCurrencyMismatch = errors.New("mandate: cart currency does not match the intent")
+	// ErrAmountExceedsMax: the cart's amount is above the intent's max_amount.
+	ErrAmountExceedsMax = errors.New("mandate: cart amount exceeds max_amount")
+	// ErrPayeeNotAllowed: the cart's payee_account_id is not in the intent's
+	// payees.
+	ErrPayeeNotAllowed = errors.New("mandate: cart payee_account_id not in payees")
+	// ErrCartOutlivesIntent: the cart's expires_at is later than the
+	// intent's.
+	ErrCartOutlivesIntent = errors.New("mandate: cart expires_at is after the intent's")
+)
+
 // FieldError reports which member failed validation. Field is a member name
 // from this package's own schema, never taken from the input.
 type FieldError struct{ Field string }

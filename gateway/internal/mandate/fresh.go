@@ -10,9 +10,11 @@ import (
 // Freshness: is a verified mandate usable now, and has this cart been used
 // before (SPEC-003 subtask 3b, AC2 and AC4).
 //
-// Each mandate's own window is checked here. The effective expiry of a cart
-// under its intent (the earlier of the two, ADR-130 §4(v)) is subtask 4's
-// check, added on top of this one, not instead of it (decision 5).
+// Each mandate's own window is checked here, once. A cart's relation to its
+// intent's expiry is checkChain's (chain.go), added on top of this check, not
+// instead of it (decision 5). It requires the cart to expire no later than the
+// intent, so for a pair checkChain accepted, the earlier of the two
+// (ADR-130 §4(v)) is the cart's expiry, which checkCart checks.
 
 // Lifetimes and skew (SPEC-003 3b, decision 3; Ivan, 2026-12-31). They are
 // constants rather than settings: a value that differs between two gateways
@@ -73,8 +75,8 @@ func checkIntent(now time.Time, v VerifiedIntent) error {
 // checkCart reports whether a verified cart is usable at now, and claims its
 // nonce if so. The claim comes after the window checks, so a cart refused by
 // them doesn't use up its nonce (TestCheckCart_RefusedCartClaimsNothing).
-// Subtask 4's subset and binding checks don't exist yet; subtask 5 must run
-// them before checkCart, or a cart they refuse would use up its nonce.
+// Subtask 5 must run checkChain (chain.go) before checkCart, or a cart it
+// refuses would use up its nonce.
 //
 // The nonce is scoped to the agent that owns the signing key (Signed().AgentID,
 // from the verifier's key record), never to the payload's agent_id
@@ -82,7 +84,7 @@ func checkIntent(now time.Time, v VerifiedIntent) error {
 // nonce it saw from agent A first, so A's genuine cart came back as a replay;
 // a scope by key would reset on key rotation and let an agent replay all its
 // old carts by rotating. The agent survives rotation. The payload's agent_id
-// is something the signer wrote; subtask 4 is to check it against the key.
+// is something the signer wrote; checkChain checks it against the key.
 func checkCart(ctx context.Context, store nonceStore, now time.Time, v VerifiedCart) error {
 	if !v.ok {
 		return ErrNotVerified

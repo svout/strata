@@ -19,7 +19,7 @@ adr:
   - ADR-130
 created: 2026-11-20
 ---
-<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: cbfa8ffb5dc255a6b75f7479fcf1d41375d5892199452c4f126e2e472a6213c8 | content-sha256: d43bcd9eb7eca30ec15f3dcf6ee76230a3b4ce6a435db418f12236403f0e5cf6 -->
+<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: 712ff18efec568136c73ae86bd7dda648c44bafbeebb5eb7bc0f1a131da6c5c4 | content-sha256: 760390d3e921432ab97d9eca0e4bdd9aa26056a1ef3148a95be6555575846742 -->
 
 # SPEC-003 Mandate Verification
 
@@ -43,6 +43,14 @@ P1 moves money correctly but asks no questions: anyone who can reach `POST /v1/p
 Each maps to at least one automated test in CI unless marked *local*.
 
 - [ ] **AC1 Subset:** a cart mandate that is not a subset of its intent mandate is always rejected, with a reason code naming the field that failed. (Threat model attack 1.)
+  - **Not ticked (Ivan, 2026-12-31, at 4's planning): met at mandate level, not yet on the payment path.** Same pattern as AC2/AC4.
+    - *Met at 4:*
+      - `checkChain` refuses each of the eight checks with its own fixed-text sentinel naming the field (`TestCheckChain_EachCheckRefuses`, 11 subtests, including the boundaries amount = max, second payee, expiry = intent's);
+      - the error is the bare sentinel (`TestCheckChain_ReturnsBareSentinels`);
+      - `ok` unset on either value is refused (`TestCheckChain_NotVerifiedRefused`);
+      - order is pinned: digest first absolutely (`TestCheckChain_DigestReportedFirst`), authority before body agent (`TestCheckChain_UnauthorisedKeyReportedFirst`), currency before amount (`TestCheckChain_CurrencyBeforeAmount`);
+      - the committed vectors are a bound pair (`TestCheckChain_CommittedJWSVectors`).
+    - *Remaining, subtask 5:* the payment-path wiring and the reason-code mapping.
 - [ ] **AC2 Replay:** a replayed mandate never succeeds twice, including under concurrent submission of the same nonce. (Attack 2.)
   - **Not ticked (Ivan, 2026-12-31, 3b decision 3): met at mandate level, not yet on the payment path.**
     - *Met at 3b:*
@@ -187,16 +195,58 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
       - Run subtask 4's subset and binding checks **before** `checkCart`, or a cart they refuse uses up its nonce.
       - Map `ErrReplayed`, `ErrNonceStoreUnavailable` and a ctx error to distinct outcomes.
       - Wire one shared client (`ContextTimeoutEnabled`) into `NewRedisNonces`.
-- [ ] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
+    - **Found in CI after merge (2026-12-31, on subtask 4's PR): a burst sheds as unavailable.** `TestCheckCart_ConcurrentClaimOnce` failed in CI: 1 accepted, 15 replays, 16 `ErrNonceStoreUnavailable`. Locally it had never failed.
+      - **Ivan's hypothesis, disproved:** pool waiting. The runner (16 GB, so GitHub's 4-vCPU Linux runner) gives go-redis a default pool of 10 × 4 = 40, larger than the 32 claims. A pool pinned to 4 didn't reproduce it locally either: round trips are sub-millisecond.
+      - **Cause:** each test gets a fresh client with no connections, and Redis had become ready a second before. Each of the 32 claims dialed a new connection inside `Claim`'s 50 ms. go-redis dials on a background context but the caller waits only until its own deadline (`internal/pool/pool.go` `queuedNewConn`, v9.22.0), and the new connection's handshake runs on the caller's context.
+      - **Confirmed locally:** with a dialer slowed to 60 ms, a cold pool sheds all 32 and a warmed pool sheds none. Inferred, not measured: CI's actual dial times.
+      - **Fix (Ivan):** the test is split. `TestCheckCart_ConcurrentClaimOnce` warms a pool of 64 first (checked) and keeps the strict 1 + 31. The new `TestCheckCart_BurstShedsAsUnavailable` pins the shedding on purpose, for a cold dial and for pool waiting (pool 4, 10 ms per command): at most one accepted, every other a replay or unavailable, at least one unavailable. The 50 ms budget is unchanged: it exists so a stalled Redis can't eat the request deadline. Mutants red: fail open; unavailable reported as replay; a warm loop opening fewer connections than it checks for.
+      - **Second CI run (2026-12-31): the warm-up's own guard fired.** "warm: 31 connections in the pool, want at least 32". 32 concurrent PINGs don't guarantee 32 distinct connections: one that finishes first returns its connection and a later one reuses it. `warmPool` now holds each connection (`rdb.Conn()`) until all n are open, then returns them; go-redis's `StickyConnPool.freeConn` puts a healthy one back with `Put`. It checks `IdleConns ≥ n`. Mutant red: releasing each connection before opening the next leaves 1 idle, and the count catches it. The guard reported that it couldn't do its job, rather than letting the burst dial again.
+      - **Production consequence, a capacity characteristic, not a bug:** a burst that needs new connections (gateway start, or after go-redis closes connections idle for 30 min) or more connections than the pool has gets claims refused as unavailable. The path fails closed, so legitimate payments are refused. The rule is now in `gateway/CLAUDE.md`, with the 10b-i instance; the decision is subtask 5's; P6 measures it.
+- [x] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
   - **Semantic comparison of two parsed mandates, field by field, not canonicalisation** (open question 1, consequence 1).
   - **Binding checks (Ivan, 2026-11-26; ADR-130).** `intent_digest` binds the cart to the exact signed intent bytes, so a cart can't be paired with a different version of its intent. But the digest binds **content, not the actor**: a cart signed by agent B could reference agent A's intent by digest. So this step also checks, each with its own reason code and a test that fails when the check is removed:
     1. **The key that signed the cart belongs to the agent named in the intent.** This is the real authority check. The cart's `agent_id` is defence in depth: it must equal both the signing key's owner and the intent's `agent_id`.
     2. Cart `amount` ≤ intent `max_amount`.
     3. Cart `currency` = intent `currency` (otherwise a cart in a weaker currency runs against a GBP ceiling).
     4. Cart `payee_account_id` ∈ intent `payees`.
-    5. **The effective expiry is the earlier of the two,** computed once as a derived value (`min(intent.expires_at, cart.expires_at)`) and checked once, not two independent checks (the open-question-3 lesson).
+    5. **The effective expiry is the earlier of the two,** ~~computed once as a derived value (`min(intent.expires_at, cart.expires_at)`) and checked once~~, not two independent checks (the open-question-3 lesson).
+       - **Amended at 4 (Ivan, 2026-12-31): refuse, don't clip.** The chain refuses a cart whose `expires_at` is later than its intent's. Each mandate's own window is checked once, by `checkIntent` and `checkCart` (3b). For a pair the chain accepts, the earlier of the two is therefore the cart's expiry, and no `min()` is computed. Clipping would silently shorten a cart's validity without the agent ever learning its cart was inconsistent with its intent; refusing fails loudly and says what to fix. Pinned by `TestCheckChain_EachCheckRefuses` ("cart expires with the intent", "cart outlives the intent by 1 s"). ADR-130 consequence "Built at SPEC-003 subtask 4".
   - **Takes `VerifiedIntent` and `VerifiedCart`, and refuses either with `ok` unset,** with its own test (3a). Per-mandate expiry is 3b's; this step adds the relationship (cart expiry no later than intent expiry) on top of it, not instead (decision 5 at 3b).
+  - **Decisions at planning (Ivan, 2026-12-31, "go" with five additions):**
+    1. **`intent_digest` is checked first, as the precondition:** until it holds, the cart hasn't committed to this intent, and every later check compares against an intent it never referenced. A plain comparison is correct: both sides arrive with the request, so there is no secret to leak.
+    2. **Unexported `checkChain`,** as in 3b, until 5 designs the post-check type. AC1 not ticked.
+    3. **Plain fixed-text sentinels, for redaction first:** a field-error type invites carrying the offending value, and mandate content must not reach error text (AC6). The closed set for 5's mapping is secondary.
+    4. **Expiry stated precisely:** see bullet 5's amendment.
+    5. **Deferred:** who signed the intent (subtask 8, with key ownership); the composed check-then-claim function (subtask 5); cart `issued_at` ≥ intent `issued_at`, recorded under subtask 8 as a required check with its trigger.
+    - Order of 2 before 3: an unauthorised key reports the authority error even if the body copies the intent's agent; reversed, it would read as a body inconsistency.
+  - **As built (2026-12-31):**
+    - New `gateway/internal/mandate/chain.go`: unexported `checkChain(in VerifiedIntent, c VerifiedCart) error`. It is pure: no store, ctx or clock. Order: (0) `ok` → (1) `intent_digest` = hex of `in.Signed().Digest` → (2) `c.Signed().AgentID` = intent `agent_id` → (3) cart `agent_id` = its signer → (4) currency → (5) amount ≤ `max_amount` (inclusive, int64 minor units) → (6) payee ∈ `payees` → (7) cart `expires_at` ≤ intent `expires_at` (inclusive).
+    - Seven fixed-text sentinels in `mandate.go`: `ErrIntentDigestMismatch`, `ErrAgentNotAuthorised`, `ErrCartAgentMismatch`, `ErrCurrencyMismatch`, `ErrAmountExceedsMax`, `ErrPayeeNotAllowed`, `ErrCartOutlivesIntent` (an additive Registry interface change, approved at planning). `doc.go` has a "Chain binding" section, and the stale "subtask 4 doesn't exist yet" comments in `fresh.go`/`verify.go` were reworded.
+    - New `chain_test.go`: variants of the committed vectors are edited and re-signed in the test with the TEST-ONLY keys. Nothing was added to `testdata/`.
+    - 7 files, as planned.
+  - **Verify (2026-12-31):** `make lint test-cold` green (run again after the review fixes). Scoped `mandate` with `-race`: 145 PASS, 0 skips (Redis tests ran via testcontainers).
+    - **Mutants:** 22, each red on a named test: each check removed; only one `ok` checked (×2); `>`→`>=` on amount and expiry; first payee only; the sentinel wrapped with its value; 2↔3 and 4↔5 swapped; check 1 moved after each of checks 2–7 (6, added at review S2).
+    - **Bench** (throwaway, via `-overlay`, not in the repo; Apple M5): `checkChain` 40–45 ns/op, 2 allocs (the hex encode). Local figure only, not AC7's.
+  - **Review (2026-12-31):** 0 blockers, 4 shoulds, 4 nits. All applied (Ivan).
+    - **S2:** nothing pinned "digest first": moving check 1 to the end stayed green. Ivan strengthened the proposed test: a pair that fails *every* check at once, so the test pins the position absolutely, not relative to one neighbour (`TestCheckChain_DigestReportedFirst`).
+    - **S1:** a wrong "why" in a test comment (zero values would have gone red, for the wrong reason).
+    - **S3:** three comments described 5's wiring in the present tense; now conditional.
+    - **S4:** §4(v) realised as a refusal, recorded in ADR-130 and bullet 5 above.
+    - **N1:** edits captured the parent `t`, so a failed edit reported "FailNow on a parent" instead of the missing string. Now each subtest passes its own `t`, demonstrated with a broken edit.
+    - **N2:** the comparison's reason is now the canonical-form rule (`unmarshalID`, `validCurrency`, `validDigest`).
+    - **N3, N4:** test citation, line wrap.
+  - **AC mapping:** AC1 met at mandate level, not ticked (decision 2); recorded under AC1.
+  - **⚠ For subtask 5:** run verify → `checkIntent` → `checkChain` → `checkCart`, the claim last, so a cart the chain refuses never uses up its nonce. Map each chain sentinel to its own reason code.
 - [ ] 5. `decisions` record and the closed reason-code set; wired into the payment path so a refusal is recorded and a payment is not created. Fail-closed behaviour and its distinct codes (AC5). Log canary test (AC6).
+  - **Order (from 3b and 4, Ivan, 2026-12-31):** verify → `checkIntent` → `checkChain` → `checkCart`. The nonce claim is last, so a cart refused by any earlier check never uses up its nonce. Each of `checkChain`'s seven sentinels gets its own reason code (AC1).
+  - **Decide the nonce store, not a mitigation (Ivan, 2026-12-31, after 3b's CI finding).** The fail-closed nonce check makes Redis load-bearing for payment availability: Redis down or slow now means payments refused. That reverses P1's choice in ADR-119, where the lock fails open because PostgreSQL holds the guarantee. It is defensible for an authorisation check (a nonce that can't be checked is a replay that can't be ruled out), but it is an architectural change (ADR-130 consequence). Elsewhere PostgreSQL holds the guarantees (ADR-118, ADR-120, ADR-123) and Redis, where it appears, is an optimisation (ADR-119). The nonce store breaks that pattern by making Redis the only guarantee for an authorisation property. This subtask is where the nonce check meets the payment transaction, so the question can be answered here.
+    - **Option to weigh: claim the nonce as a row in the payment's SERIALIZABLE transaction,** with a unique constraint on (agent, nonce), as `idem` does for idempotency keys. If it works, in one move it:
+      - makes a refused cart roll back its claim, which dissolves 3b decision 6's burned-nonce cost;
+      - removes the per-call-budget exposure, because there is no separate store call;
+      - removes the per-call token and lost-reply handling built at 3b;
+      - puts the guarantee where every other guarantee in the system lives.
+    - **Its costs:** expiry needs a sweep, not a TTL; 3b's `RedisNonces` becomes a fast path or goes away; the claim's cost moves into the payment transaction (measure it against the budgets).
+    - **If Redis stays the store, the targeted mitigation for 3b's finding is `MinIdleConns`** (connections opened ahead, so no claim dials inside its budget). **An ADR-127-style concurrency bound does not fix it:** the problem is that each call must dial, not that too many calls run at once. Four bounded calls on a cold pool still make four dials inside four budgets. The bound addresses only the pool-wait half.
   - **Outside consumers get a post-check type, not a bare `Verified*`** (Ivan, 2026-12-31, at 3a): decide the mechanism here, and whether `VerifiedIntent`/`VerifiedCart` stay exported (see 3a's ⚠).
   - **Append-only from day one** (open question 5): no updates, no deletes, enforced by the package that owns the table. **No `prev_hash` or `seq` columns:** P5 adds the chain columns in its own migration, which is only meaningful because the rows underneath were never mutable.
 - [ ] 6. Wire the console's Decisions screen and detail drawer to the real gateway for this path only; update the prototype notice's positive list (AC9).
@@ -205,6 +255,8 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
 
 **Completing P2 (subtasks 8 onward).**
 - [ ] 8. Agent registry: registration and key storage, replacing the hard-coded key from subtask 2.
+  - **Required check, triggered here (Ivan, 2026-12-31, at 4): cart `issued_at` ≥ intent `issued_at`.** It is unexploitable while one key signs both mandates. It stops being unexploitable once this subtask lets the intent be signed by the user and the cart by the agent: a user authorising spending from tomorrow could have an agent present a cart today, and nothing would catch it. Deferring was safe until now because 3b's not-yet-valid check on the intent itself (`checkIntent`) refuses an intent whose `issued_at` is more than `ClockSkew` in the future, which limits the damage. Add it to `checkChain` with its own sentinel and boundary tests.
+  - **Also decide here:** who may sign an intent (whether its `Signed().AgentID` must equal its `agent_id`, or a payer key signs it). Deferred from 4.
 - [ ] 9. Key rotation and the revocation list (AC10).
 - [ ] 10. Merchant identity binding (AC11, attack 4).
 - [ ] 11. Category scope in the intent mandate (AC12, attack 6).

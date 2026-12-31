@@ -61,6 +61,19 @@
 // the cart with ErrNonceStoreUnavailable, kept apart from ErrReplayed
 // (SPEC-003 AC5).
 //
+// # Chain binding (SPEC-003 4)
+//
+// checkChain decides whether a verified cart may run under a verified intent.
+// Its first check, the precondition for the rest, is that the cart's
+// intent_digest is this intent's digest. Then come the authority check (the
+// cart's signing key belongs to the intent's agent_id) and the agent_id
+// consistency check. After those, currency, amount ≤ max_amount, payee in
+// payees, and cart expires_at ≤ intent expires_at. Each failure is its own
+// fixed-text error naming the field (SPEC-003 AC1;
+// TestCheckChain_EachCheckRefuses, TestCheckChain_ReturnsBareSentinels).
+// checkChain claims nothing and reads no clock. Subtask 5 is to run it before
+// checkCart (3b's ⚠), so a cart it refuses keeps its nonce.
+//
 // # Parsing
 //
 // The parsed form is strict, so the bytes have one meaning: duplicate

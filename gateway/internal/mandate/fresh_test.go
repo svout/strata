@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -391,17 +392,19 @@ func TestCheckCart_ReplayRedis(t *testing.T) {
 	}
 }
 
-// AC2: 32 concurrent submissions of one cart give exactly one success and 31
-// replays, through checkCart and Redis.
-func TestCheckCart_ConcurrentClaimOnce(t *testing.T) {
-	t.Parallel()
-	store := redisNonces(t, testutil.Redis(t))
+// burstSize is how many concurrent submissions of one cart the burst tests
+// make.
+const burstSize = 32
+
+// claimBurst submits one cart burstSize times at once, through checkCart and
+// Redis, and counts the outcomes. Any other error fails the test.
+func claimBurst(t *testing.T, store *idem.RedisNonces) (ok, replayed, unavailable int) {
+	t.Helper()
 	c := cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t))
-	const n = 32
-	errs := make(chan error, n)
+	errs := make(chan error, burstSize)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for range n {
+	for range burstSize {
 		wg.Go(func() {
 			<-start
 			errs <- checkCart(t.Context(), store, time.Unix(t0, 0), c)
@@ -410,19 +413,153 @@ func TestCheckCart_ConcurrentClaimOnce(t *testing.T) {
 	close(start)
 	wg.Wait()
 	close(errs)
-	var ok, replayed int
 	for err := range errs {
 		switch {
 		case err == nil:
 			ok++
 		case errors.Is(err, ErrReplayed):
 			replayed++
+		case errors.Is(err, ErrNonceStoreUnavailable):
+			unavailable++
 		default:
 			t.Errorf("unexpected error: %v", err)
 		}
 	}
-	if ok != 1 || replayed != n-1 {
-		t.Fatalf("%d accepted, %d replays; want 1, %d", ok, replayed, n-1)
+	return ok, replayed, unavailable
+}
+
+// warmPool opens n connections on rdb and leaves them idle in its pool, under
+// a deadline far longer than redisCallTimeout. The dials and handshakes then
+// happen here, not inside a claim's 50 ms.
+//
+// Each connection is held (rdb.Conn) until all n are open, so they are n
+// distinct connections. Concurrent PINGs don't guarantee that: a PING that
+// finishes first returns its connection, and a later one reuses it instead of
+// dialing (in CI that warmed 31 of 32, caught by the count below). Conn.Close
+// puts a healthy connection back in rdb's pool (go-redis StickyConnPool
+// freeConn). go-redis keeps idle connections (MaxIdleConns 0 closes none;
+// ConnMaxIdleTime is 30 min), and the count is checked, so a pool that dropped
+// them fails here rather than letting the burst dial again.
+func warmPool(t *testing.T, rdb *redis.Client, n int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	held := make([]*redis.Conn, 0, n)
+	for range n {
+		cn := rdb.Conn()
+		held = append(held, cn)
+		if err := cn.Ping(ctx).Err(); err != nil {
+			t.Fatalf("warm: %v", err)
+		}
+	}
+	for _, cn := range held {
+		if err := cn.Close(); err != nil {
+			t.Fatalf("warm: return connection: %v", err)
+		}
+	}
+	if got := int(rdb.PoolStats().IdleConns); got < n {
+		t.Fatalf("warm: %d idle connections in the pool, want at least %d", got, n)
+	}
+}
+
+// AC2: burstSize concurrent submissions of one cart give exactly one success
+// and every other is a replay, through checkCart and Redis.
+//
+// The pool is warmed first, so this measures the claim, not connection set-up.
+// Cold, each submission had to dial a new connection inside its own 50 ms
+// budget. On a CI runner, just after the Redis container started, 16 of 32
+// came back unavailable (2026-12-31; go-redis waits for the dial on the
+// caller's context, internal/pool/pool.go queuedNewConn). The pool is larger
+// than the burst (warmPool checks), so no submission waits for a connection
+// either. Shedding under load is TestCheckCart_BurstShedsAsUnavailable's.
+func TestCheckCart_ConcurrentClaimOnce(t *testing.T) {
+	t.Parallel()
+	base := testutil.Redis(t)
+	opts := *base.Options()
+	opts.PoolSize = 2 * burstSize
+	rdb := redis.NewClient(&opts)
+	t.Cleanup(func() { _ = rdb.Close() })
+	warmPool(t, rdb, burstSize)
+
+	ok, replayed, unavailable := claimBurst(t, redisNonces(t, rdb))
+	if ok != 1 || replayed != burstSize-1 {
+		t.Fatalf("%d accepted, %d replays, %d unavailable; want 1, %d, 0", ok, replayed, unavailable, burstSize-1)
+	}
+}
+
+// slowConn delays every write by delay, so a command holds its connection at
+// least that long.
+type slowConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c slowConn) Write(b []byte) (int, error) {
+	time.Sleep(c.delay)
+	return c.Conn.Write(b)
+}
+
+// A documented capacity characteristic, not a bug: when acquiring a
+// connection takes longer than redisCallTimeout, a claim is refused as
+// unavailable, and since checkCart fails closed, so is the payment. What
+// still holds under load is that at most one submission succeeds, and every
+// other is a replay or unavailable, never a second success. The acquisition
+// is made slow on purpose, in the two ways it happens:
+//   - cold dial: every dial takes longer than the budget (what CI hit);
+//   - pool wait: a pool of 4 serves the burst, each command holding its
+//     connection for 10 ms, so later submissions queue past 50 ms.
+//
+// The production consequence and the store decision are SPEC-003's (3b,
+// subtask 5) and ADR-130's.
+func TestCheckCart_BurstShedsAsUnavailable(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		opts func(*redis.Options)
+		warm bool
+	}{
+		{"cold dial", func(o *redis.Options) {
+			d := &net.Dialer{}
+			o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				time.Sleep(60 * time.Millisecond) // longer than redisCallTimeout (50 ms)
+				return d.DialContext(ctx, network, addr)
+			}
+		}, false},
+		{"pool wait", func(o *redis.Options) {
+			o.PoolSize = 4
+			d := &net.Dialer{}
+			o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				cn, err := d.DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return slowConn{cn, 10 * time.Millisecond}, nil
+			}
+		}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := testutil.Redis(t)
+			opts := *base.Options()
+			tc.opts(&opts)
+			rdb := redis.NewClient(&opts)
+			t.Cleanup(func() { _ = rdb.Close() })
+			if tc.warm {
+				warmPool(t, rdb, opts.PoolSize)
+			}
+			ok, replayed, unavailable := claimBurst(t, redisNonces(t, rdb))
+			if ok > 1 {
+				t.Fatalf("%d accepted; at most one submission of a cart may succeed", ok)
+			}
+			if ok+replayed+unavailable != burstSize {
+				t.Fatalf("%d + %d + %d outcomes, want %d", ok, replayed, unavailable, burstSize)
+			}
+			if unavailable == 0 {
+				t.Fatalf("no submission shed (%d accepted, %d replays): the slowed acquisition didn't reach the budget, so this test measured nothing", ok, replayed)
+			}
+			t.Logf("%d accepted, %d replays, %d unavailable", ok, replayed, unavailable)
+		})
 	}
 }
 
