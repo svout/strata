@@ -71,14 +71,15 @@ type FieldError struct{ Field string }
 func (e *FieldError) Error() string { return "mandate: invalid field " + e.Field }
 func (e *FieldError) Unwrap() error { return ErrInvalidField }
 
-// Intent is what a payer authorises an agent to do: spend up to MaxAmount in
+// intent is what a payer authorises an agent to do: spend up to MaxAmount in
 // Currency, paying only the accounts in Payees, between IssuedAt and
-// ExpiresAt (Unix seconds).
+// ExpiresAt (Unix seconds). It is unexported so that only this package can
+// fill one; code elsewhere reads it through VerifiedIntent (verified.go).
 //
 // Payees is the slice's deliberate simplification: a real mandate scopes by
 // merchant class or category rather than enumerating accounts, which SPEC-003
 // subtasks 10 and 11 add.
-type Intent struct {
+type intent struct {
 	V              int         `json:"v"`
 	Type           string      `json:"type"`
 	MandateID      uuid.UUID   `json:"mandate_id"`
@@ -92,11 +93,12 @@ type Intent struct {
 	Nonce          string      `json:"nonce"` // 16 random bytes, base64url
 }
 
-// Cart is one purchase an agent makes under an intent. IntentDigest is the
+// cart is one purchase an agent makes under an intent, read elsewhere
+// through VerifiedCart. IntentDigest is the
 // SHA-256, in lowercase hex, of the intent's payload bytes as received, so a
 // cart is committed to one exact signed intent (ADR-130). Amount must equal
 // the sum of the items.
-type Cart struct {
+type cart struct {
 	V              int       `json:"v"`
 	Type           string    `json:"type"`
 	MandateID      uuid.UUID `json:"mandate_id"`

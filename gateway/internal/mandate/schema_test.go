@@ -26,6 +26,7 @@ func TestSchema_MatchesTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	type object struct {
+		Type                 string                        `json:"type"`
 		Properties           map[string]stdjson.RawMessage `json:"properties"`
 		Required             []string                      `json:"required"`
 		AdditionalProperties *bool                         `json:"additionalProperties"`
@@ -36,7 +37,23 @@ func TestSchema_MatchesTypes(t *testing.T) {
 	if err := stdjson.Unmarshal(raw, &schema); err != nil {
 		t.Fatal(err)
 	}
-	for name, of := range map[string]any{"Intent": Intent{}, "Cart": Cart{}, "Item": Item{}} {
+	// The schema's $defs names and the Go types they map to, stated rather
+	// than derived: the Go types are unexported (intent, cart) while the
+	// schema keeps its published names. The key sets must be equal, so a
+	// object $def renamed or added on the schema side isn't silently left
+	// out. The other $defs (Uuid, Currency, ...) are shared value types.
+	types := map[string]any{"Intent": intent{}, "Cart": cart{}, "Item": Item{}}
+	var objects []string
+	for name, d := range schema.Defs {
+		if d.Type == "object" {
+			objects = append(objects, name)
+		}
+	}
+	slices.Sort(objects)
+	if want := slices.Sorted(maps.Keys(types)); !slices.Equal(objects, want) {
+		t.Fatalf("schema object $defs = %v, want exactly %v", objects, want)
+	}
+	for name, of := range types {
 		s, ok := schema.Defs[name]
 		if !ok {
 			t.Fatalf("schema has no %s", name)

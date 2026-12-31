@@ -142,16 +142,19 @@ func jwsVector(t testing.TB, name string) []byte {
 func TestVerify_Vectors(t *testing.T) {
 	t.Parallel()
 	v := testVerifier(t)
-	in, is, err := v.VerifyIntent(jwsVector(t, "intent.jws"))
+	in, err := v.VerifyIntent(jwsVector(t, "intent.jws"))
 	if err != nil {
 		t.Fatalf("intent.jws: %v", err)
 	}
-	c, cs, err := v.VerifyCart(jwsVector(t, "cart.jws"))
+	c, err := v.VerifyCart(jwsVector(t, "cart.jws"))
 	if err != nil {
 		t.Fatalf("cart.jws: %v", err)
 	}
-	if in.MaxAmount != 50000 || c.Amount != 3499 || is.KeyID != testKid || cs.KeyID != testKid {
-		t.Fatalf("values wrong: %+v %+v %+v %+v", in, is, c, cs)
+	if in.MaxAmount() != 50000 || c.Amount() != 3499 || in.Signed().KeyID != testKid || c.Signed().KeyID != testKid {
+		t.Fatalf("values wrong: %+v %+v", in, c)
+	}
+	if !in.ok || !c.ok {
+		t.Fatal("a verified mandate has ok unset")
 	}
 }
 
@@ -161,21 +164,22 @@ func TestVerify_Vectors(t *testing.T) {
 func TestVerify_DigestIsReceivedBytes(t *testing.T) {
 	t.Parallel()
 	v := testVerifier(t)
-	_, is, err := v.VerifyIntent(jwsVector(t, "intent.jws"))
+	in, err := v.VerifyIntent(jwsVector(t, "intent.jws"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, cs, err := v.VerifyCart(jwsVector(t, "cart.jws"))
+	c, err := v.VerifyCart(jwsVector(t, "cart.jws"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	is, cs := in.Signed(), c.Signed()
 	if is.Digest != sha256.Sum256(vector(t, "intent.json")) {
 		t.Error("intent digest is not SHA-256 of intent.json's bytes")
 	}
 	if cs.Digest != sha256.Sum256(vector(t, "cart.json")) {
 		t.Error("cart digest is not SHA-256 of cart.json's bytes")
 	}
-	if c.IntentDigest != hex.EncodeToString(is.Digest[:]) {
+	if c.IntentDigest() != hex.EncodeToString(is.Digest[:]) {
 		t.Error("cart's intent_digest is not the intent JWS's digest")
 	}
 }
@@ -222,7 +226,7 @@ func TestVerify_Rejects(t *testing.T) {
 		"payload trailing bits set":  {signedSegments(t, h, respellLast(t, enc(padTo(t, cart, 565)))), ErrMalformed},
 		"payload of an empty object": {sign(testPriv, testHeader, []byte(`{}`)), ErrUnsupportedVersion},
 	} {
-		_, _, err := v.VerifyCart(tc.in)
+		_, err := v.VerifyCart(tc.in)
 		if !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
@@ -258,7 +262,7 @@ func signedSegments(t testing.TB, h, p string) []byte {
 func TestVerify_ZeroVerifierRejects(t *testing.T) {
 	t.Parallel()
 	var v Verifier
-	if _, _, err := v.VerifyCart(jwsVector(t, "cart.jws")); !errors.Is(err, ErrUnknownKey) {
+	if _, err := v.VerifyCart(jwsVector(t, "cart.jws")); !errors.Is(err, ErrUnknownKey) {
 		t.Fatalf("err = %v, want ErrUnknownKey", err)
 	}
 }
@@ -281,13 +285,13 @@ func TestVerify_MalformedAndUnauthorisedDistinct(t *testing.T) {
 		"unknown kid":      sign(testPriv, `{"alg":"EdDSA","kid":"other"}`, cart),
 	}
 	for name, in := range malformed {
-		_, _, err := v.VerifyCart(in)
+		_, err := v.VerifyCart(in)
 		if !errors.Is(err, ErrMalformed) || errors.Is(err, ErrBadSignature) || errors.Is(err, ErrUnknownKey) {
 			t.Errorf("%s: err = %v, want malformed only", name, err)
 		}
 	}
 	for name, in := range unauthorised {
-		_, _, err := v.VerifyCart(in)
+		_, err := v.VerifyCart(in)
 		unauthorisedErr := errors.Is(err, ErrBadSignature) || errors.Is(err, ErrUnknownKey)
 		if !unauthorisedErr || errors.Is(err, ErrMalformed) || errors.Is(err, ErrTooLarge) {
 			t.Errorf("%s: err = %v, want unauthorised only", name, err)
@@ -328,12 +332,12 @@ func TestVerify_HeaderRules(t *testing.T) {
 		"trailing data":    `{"alg":"EdDSA",` + k + `}{}`,
 		"unknown nested":   `{"alg":"EdDSA",` + k + `,"x":[[[[1]]]]}`,
 	} {
-		if _, _, err := v.VerifyCart(sign(testPriv, header, cart)); !errors.Is(err, ErrMalformed) {
+		if _, err := v.VerifyCart(sign(testPriv, header, cart)); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: err = %v, want ErrMalformed", name, err)
 		}
 	}
 	// typ is optional: without it the mandate verifies.
-	if _, _, err := v.VerifyCart(sign(testPriv, `{"alg":"EdDSA",`+k+`}`, cart)); err != nil {
+	if _, err := v.VerifyCart(sign(testPriv, `{"alg":"EdDSA",`+k+`}`, cart)); err != nil {
 		t.Errorf("header without typ: %v", err)
 	}
 }
@@ -352,7 +356,7 @@ func TestHeader_LongestPlainFits(t *testing.T) {
 	if len(header) != 108 || len(header) > maxHeaderBytes {
 		t.Fatalf("longest header is %d bytes, the comment says 108 (cap %d)", len(header), maxHeaderBytes)
 	}
-	if _, _, err := v.VerifyCart(sign(testPriv, header, vector(t, "cart.json"))); err != nil {
+	if _, err := v.VerifyCart(sign(testPriv, header, vector(t, "cart.json"))); err != nil {
 		t.Fatalf("longest header: %v", err)
 	}
 }
@@ -398,7 +402,7 @@ func TestVerify_Shape(t *testing.T) {
 		"standard base64":  h + "." + mid(p, "+") + "." + s,
 		"space in payload": h + "." + mid(p, " ") + "." + s,
 	} {
-		if _, _, err := v.VerifyCart([]byte(in)); !errors.Is(err, ErrMalformed) {
+		if _, err := v.VerifyCart([]byte(in)); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: err = %v, want ErrMalformed", name, err)
 		}
 	}
@@ -421,11 +425,11 @@ func TestVerify_BeforeParse(t *testing.T) {
 	entries := map[string]entry{
 		"cart": {
 			parse:  func(b []byte) error { _, err := parseCart(b); return err },
-			verify: func(b []byte) error { _, _, err := v.VerifyCart(b); return err },
+			verify: func(b []byte) error { _, err := v.VerifyCart(b); return err },
 		},
 		"intent": {
 			parse:  func(b []byte) error { _, err := parseIntent(b); return err },
-			verify: func(b []byte) error { _, _, err := v.VerifyIntent(b); return err },
+			verify: func(b []byte) error { _, err := v.VerifyIntent(b); return err },
 		},
 	}
 	for _, tc := range []struct {
@@ -462,10 +466,10 @@ func TestVerify_BeforeParse(t *testing.T) {
 func TestVerify_TypeConfusion(t *testing.T) {
 	t.Parallel()
 	v := testVerifier(t)
-	if _, _, err := v.VerifyCart(jwsVector(t, "intent.jws")); !errors.Is(err, ErrWrongType) {
+	if _, err := v.VerifyCart(jwsVector(t, "intent.jws")); !errors.Is(err, ErrWrongType) {
 		t.Errorf("intent as cart: %v, want ErrWrongType", err)
 	}
-	if _, _, err := v.VerifyIntent(jwsVector(t, "cart.jws")); !errors.Is(err, ErrWrongType) {
+	if _, err := v.VerifyIntent(jwsVector(t, "cart.jws")); !errors.Is(err, ErrWrongType) {
 		t.Errorf("cart as intent: %v, want ErrWrongType", err)
 	}
 }
@@ -491,29 +495,29 @@ func TestVerify_Limits(t *testing.T) {
 	cart := vector(t, "cart.json")
 
 	// The whole input. Without its check, a dot-less input is ErrMalformed.
-	if _, _, err := v.VerifyCart(bytes.Repeat([]byte("A"), maxCompactBytes)); !errors.Is(err, ErrMalformed) {
+	if _, err := v.VerifyCart(bytes.Repeat([]byte("A"), maxCompactBytes)); !errors.Is(err, ErrMalformed) {
 		t.Errorf("input of maxCompactBytes: %v, want ErrMalformed", err)
 	}
-	if _, _, err := v.VerifyCart(bytes.Repeat([]byte("A"), maxCompactBytes+1)); !errors.Is(err, ErrTooLarge) {
+	if _, err := v.VerifyCart(bytes.Repeat([]byte("A"), maxCompactBytes+1)); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("input of maxCompactBytes+1: %v, want ErrTooLarge", err)
 	}
 
 	// The header, validly signed: without its check, the +1 case verifies.
 	short := []byte(`{"alg":"EdDSA","kid":"` + testKid + `"}`)
-	if _, _, err := v.VerifyCart(sign(testPriv, string(padTo(t, short, maxHeaderBytes)), cart)); err != nil {
+	if _, err := v.VerifyCart(sign(testPriv, string(padTo(t, short, maxHeaderBytes)), cart)); err != nil {
 		t.Errorf("header of maxHeaderBytes: %v", err)
 	}
-	if _, _, err := v.VerifyCart(sign(testPriv, string(padTo(t, short, maxHeaderBytes+1)), cart)); !errors.Is(err, ErrTooLarge) {
+	if _, err := v.VerifyCart(sign(testPriv, string(padTo(t, short, maxHeaderBytes+1)), cart)); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("header of maxHeaderBytes+1: %v, want ErrTooLarge", err)
 	}
 
 	// The payload. At the limit it verifies and parses. One over is signed
 	// with the wrong key, so without the edge check it would be
 	// ErrBadSignature (parseCart's own size check comes after verification).
-	if _, _, err := v.VerifyCart(sign(testPriv, testHeader, padTo(t, cart, MaxPayloadBytes))); err != nil {
+	if _, err := v.VerifyCart(sign(testPriv, testHeader, padTo(t, cart, MaxPayloadBytes))); err != nil {
 		t.Errorf("payload of MaxPayloadBytes: %v", err)
 	}
-	if _, _, err := v.VerifyCart(sign(otherPriv, testHeader, padTo(t, cart, MaxPayloadBytes+1))); !errors.Is(err, ErrTooLarge) {
+	if _, err := v.VerifyCart(sign(otherPriv, testHeader, padTo(t, cart, MaxPayloadBytes+1))); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("payload of MaxPayloadBytes+1: %v, want ErrTooLarge", err)
 	}
 }
@@ -538,7 +542,7 @@ func TestVerify_ErrorsDontQuoteInput(t *testing.T) {
 		"signature":   []byte(h + "." + p + "." + canary),
 		"segment":     []byte(h + "." + canary + "!." + canary),
 	} {
-		_, _, err := v.VerifyCart(in)
+		_, err := v.VerifyCart(in)
 		if err == nil {
 			t.Errorf("%s: accepted", name)
 			continue
@@ -574,7 +578,7 @@ func BenchmarkVerifyCart(b *testing.B) {
 			var lat []time.Duration
 			for b.Loop() {
 				start := time.Now()
-				_, _, err := v.VerifyCart(in)
+				_, err := v.VerifyCart(in)
 				lat = append(lat, time.Since(start))
 				if err != nil {
 					b.Fatal(err)
@@ -600,18 +604,19 @@ func reportLatency(b *testing.B, prefix string, lat []time.Duration) {
 	b.ReportMetric(at(1), prefix+"max-ms")
 }
 
-// The package exports no way to turn bytes into an Intent or Cart other than
+// The package exports no way to turn bytes into a mandate other than
 // verifying them (SPEC-003 review N2). It reads the package's own non-test
 // source and pins:
-//   - the exported functions and methods are exactly the list below, so a new
-//     exported parser (or a method on Intent or Cart) turns this red;
+//   - the exported functions and methods are exactly the list below, plus
+//     the getters on VerifiedIntent and VerifiedCart, so a new exported
+//     parser turns this red;
+//   - a getter takes no arguments and has a value receiver, so no method on
+//     a verified type can accept bytes (or anything else) to parse;
 //   - every exported variable is an errors.New sentinel, so a function value
 //     such as `var Parse = parseCart` can't slip past the first check.
 //
-// What it can't pin: Intent and Cart are plain structs with JSON tags, so
-// code elsewhere could decode bytes into them with encoding/json itself. The
-// package doc forbids that; a type that can't be built outside the package
-// would enforce it.
+// That the getters are exactly one per field is TestVerified_GetterPerField;
+// that code elsewhere can't fill a verified type is TestVerified_*.
 func TestExportedAPI_OnlyVerifyParses(t *testing.T) {
 	t.Parallel()
 	fset := token.NewFileSet()
@@ -632,7 +637,7 @@ func TestExportedAPI_OnlyVerifyParses(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("no source files found: the test would check nothing")
 	}
-	var funcs, badVars []string
+	var funcs, getters, badVars []string
 	for _, f := range files {
 		for _, d := range f.Decls {
 			switch d := d.(type) {
@@ -643,10 +648,19 @@ func TestExportedAPI_OnlyVerifyParses(t *testing.T) {
 				name := d.Name.Name
 				if d.Recv != nil {
 					recv := d.Recv.List[0].Type
-					if star, ok := recv.(*ast.StarExpr); ok {
+					star, isPtr := recv.(*ast.StarExpr)
+					if isPtr {
 						recv = star.X
 					}
-					name = recv.(*ast.Ident).Name + "." + name
+					typ := recv.(*ast.Ident).Name
+					name = typ + "." + name
+					if typ == "VerifiedIntent" || typ == "VerifiedCart" {
+						if isPtr || d.Type.Params.NumFields() != 0 || d.Type.Results.NumFields() != 1 {
+							t.Errorf("%s: a verified type's method must be a getter: value receiver, no arguments, one result", name)
+						}
+						getters = append(getters, name)
+						continue
+					}
 				}
 				funcs = append(funcs, name)
 			case *ast.GenDecl:
@@ -671,6 +685,9 @@ func TestExportedAPI_OnlyVerifyParses(t *testing.T) {
 	want := []string{"FieldError.Error", "FieldError.Unwrap", "NewVerifier", "Verifier.VerifyCart", "Verifier.VerifyIntent"}
 	if !slices.Equal(funcs, want) {
 		t.Errorf("exported functions = %v, want %v", funcs, want)
+	}
+	if len(getters) == 0 {
+		t.Error("found no getters on VerifiedIntent or VerifiedCart: the getter rule checked nothing")
 	}
 	if len(badVars) > 0 {
 		t.Errorf("exported variables that aren't errors.New sentinels: %v", badVars)

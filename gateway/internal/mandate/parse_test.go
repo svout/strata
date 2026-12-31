@@ -224,8 +224,8 @@ func TestParse_EveryMemberRequired(t *testing.T) {
 		of    any
 		parse func([]byte) error
 	}{
-		{"intent.json", Intent{}, func(b []byte) error { _, err := parseIntent(b); return err }},
-		{"cart.json", Cart{}, func(b []byte) error { _, err := parseCart(b); return err }},
+		{"intent.json", intent{}, func(b []byte) error { _, err := parseIntent(b); return err }},
+		{"cart.json", cart{}, func(b []byte) error { _, err := parseCart(b); return err }},
 	} {
 		var m map[string]stdjson.RawMessage
 		if err := stdjson.Unmarshal(vector(t, tc.file), &m); err != nil {
@@ -390,7 +390,7 @@ func FuzzParseCart(f *testing.F) {
 		if err != nil {
 			return
 		}
-		var v1 Cart
+		var v1 cart
 		if err := stdjson.Unmarshal(b, &v1); err != nil || !reflect.DeepEqual(got, v1) {
 			t.Fatalf("accepted %q, but v1 reads %+v (%v), not %+v", b, v1, err, got)
 		}
@@ -404,7 +404,7 @@ func FuzzParseIntent(f *testing.F) {
 		if err != nil {
 			return
 		}
-		var v1 Intent
+		var v1 intent
 		if err := stdjson.Unmarshal(b, &v1); err != nil || !reflect.DeepEqual(got, v1) {
 			t.Fatalf("accepted %q, but v1 reads %+v (%v), not %+v", b, v1, err, got)
 		}

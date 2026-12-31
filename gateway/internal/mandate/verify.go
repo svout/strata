@@ -88,7 +88,7 @@ func NewVerifier(kid string, pub ed25519.PublicKey) (*Verifier, error) {
 // Signed is what verification establishes about a mandate, beyond its
 // content: which key signed it, and the digest of its payload bytes as
 // received (ADR-130 §2). A cart's IntentDigest is compared against its
-// intent's Signed.Digest (SPEC-003 subtask 4).
+// intent's Signed().Digest (SPEC-003 subtask 4).
 type Signed struct {
 	KeyID  string
 	Digest [sha256.Size]byte
@@ -97,30 +97,31 @@ type Signed struct {
 // VerifyIntent verifies an intent mandate's signature and only then parses
 // its payload. A failed check returns ErrBadSignature or ErrUnknownKey; a
 // JWS that cannot be read returns ErrTooLarge or ErrMalformed; a verified
-// payload that is not a valid intent returns a parse error.
-func (v *Verifier) VerifyIntent(compact []byte) (Intent, Signed, error) {
+// payload that is not a valid intent returns a parse error. On any error the
+// result is the zero VerifiedIntent, which consumers refuse.
+func (v *Verifier) VerifyIntent(compact []byte) (VerifiedIntent, error) {
 	payload, s, err := v.verify(compact)
 	if err != nil {
-		return Intent{}, Signed{}, err
+		return VerifiedIntent{}, err
 	}
 	m, err := parseIntent(payload)
 	if err != nil {
-		return Intent{}, Signed{}, err
+		return VerifiedIntent{}, err
 	}
-	return m, s, nil
+	return VerifiedIntent{m: m, s: s, ok: true}, nil
 }
 
 // VerifyCart is VerifyIntent for a cart mandate.
-func (v *Verifier) VerifyCart(compact []byte) (Cart, Signed, error) {
+func (v *Verifier) VerifyCart(compact []byte) (VerifiedCart, error) {
 	payload, s, err := v.verify(compact)
 	if err != nil {
-		return Cart{}, Signed{}, err
+		return VerifiedCart{}, err
 	}
 	m, err := parseCart(payload)
 	if err != nil {
-		return Cart{}, Signed{}, err
+		return VerifiedCart{}, err
 	}
-	return m, s, nil
+	return VerifiedCart{m: m, s: s, ok: true}, nil
 }
 
 // verify returns the payload bytes only once the signature over them has
