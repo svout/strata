@@ -11,5 +11,6 @@ Stage 7 of the Step Loop. Do all of these, then show a 5-line summary:
 6. If context was wrong at any point this session, add a row to `VAULT/Workflow/Friction Log.md` with a cause tag.
 7. Decision made? Draft an ADR in the phase's `Decisions (ADRs)` note from `Template - ADR`.
 8. Commit: `<type>(<scope>): <what> [SPEC-NNN]`. Don't push unless asked.
+9. **Last:** amend this step's Session Log entry with a `- Commits:` line naming **every** commit the wrap-up made, in order, short hash and subject (the code commit and the spec export are often two; naming one of two looks authoritative and points at a commit without the export). Nothing is written after this. It records which code the session produced, and it keeps the Session Log the last thing touched: the session-end hook flags a commit newer than the log as unrecorded work, so a wrap-up that committed after its entry would trip it. If the session dies between the commit and this line, the entry exists without its hashes: a missing detail, not a missing record.
 
 Then tell the human to `/clear` before the next step.

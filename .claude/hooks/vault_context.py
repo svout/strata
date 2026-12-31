@@ -7,19 +7,20 @@
 
 Vault = $STRATA_VAULT, else the project dir (vault mode). Standard library only; never blocks Claude.
 """
-import json, os, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, time
 from datetime import datetime
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".turbo",
              ".obsidian", ".trash", ".claude", "_archive", ".pytest_cache", ".mypy_cache", ".ruff_cache",
              "coverage", ".cache"}
 RECORD_FILES = {"Session Log.md", "Home.md"}  # updating these is "recording", not "work"
-# Generated one-way exports of vault notes (`make export-docs`). /wrap-up writes the Session Log
-# and then exports, so an export is always newer than the log and was flagged as unrecorded work
-# after every wrap-up (the 2026-12-30 14:05 entry; the prompt reminder firing on every message).
-# An export is evidence an export ran, never of unrecorded work; check-docs guards it against hand
-# edits. Only these two directories: any other file, committed or not, still counts as work.
+# Generated one-way exports of vault notes (`make export-docs`): evidence an export ran, never of
+# unrecorded work, and check-docs guards them against hand edits. Belt and braces since the check
+# went to git (see unrecorded); only these two directories, never all of docs/.
 GENERATED_DIRS = ("docs/specs/", "docs/adr/")
+# How many recent commits to read. Only commits newer than the Session Log matter, and they sit at
+# the top of the date-ordered log; 200 is far more than one session makes.
+RECENT_COMMITS = 200
 LOG_MARK = "%% entries below, newest first — hooks insert here %%"
 AI_MARK = "%% ai-log entries below, newest first — hooks insert here %%"
 
@@ -96,6 +97,11 @@ def changed_since(root, since):
     return sorted(hits, reverse=True)
 
 
+def read_text(p):
+    with open(p, encoding="utf-8") as fh:
+        return fh.read()
+
+
 def mtime(p):
     try:
         return os.path.getmtime(p)
@@ -104,12 +110,86 @@ def mtime(p):
 
 
 def unrecorded(project, vault, marker):
+    """Work done since the vault was last updated: [(time, relpath)], newest first.
+
+    "Since" is the later of the session's start and the Session Log's last update. In a git repo
+    the answer comes from git, not from modification times: an mtime is a filesystem artefact
+    that `git switch` refreshes on unchanged files and that every export trips, so it flagged
+    work that wasn't there. Two checks instead (Ivan, 2026-12-31):
+      - uncommitted changes (`git status`), which is exact and catches work in progress;
+      - files in a local commit whose committer time is later than "since": work committed
+        without a wrap-up. /wrap-up amends its Session Log entry with its commit hashes after
+        committing, so the log is touched last and its own commits are never newer than it.
+    Outside a git repo (vault mode) it falls back to the mtime walk.
+    """
     start = mtime(marker)
     if not start:
         return []
     log_m = mtime(os.path.join(vault, "Workflow", "Session Log.md"))
     since = max(start, log_m)
-    return changed_since(project, since)
+    hits = git_changed_since(project, since)
+    if hits is None:
+        return changed_since(project, since)
+    return hits
+
+
+def is_work(rel):
+    """The same filters as the mtime walk, for a repo-relative path from git."""
+    parts = rel.split("/")
+    return not (set(parts[:-1]) & SKIP_DIRS or parts[-1] in RECORD_FILES or parts[-1] == ".DS_Store"
+                or rel.startswith(GENERATED_DIRS))
+
+
+def git(project, *args):
+    """stdout of a git command in `project`, or None if git can't answer (not a repo, no git)."""
+    try:
+        r = subprocess.run(["git", "-C", project, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def git_changed_since(project, since):
+    """Uncommitted changes plus files in local commits newer than `since`; None if not a git repo."""
+    status = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if status is None:
+        return None
+    hits = {}
+    # -z entries are "XY path"; a rename or copy is followed by its old path as its own entry.
+    entries = status.split("\0")
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        if e[0] in "RC":
+            i += 1  # skip the old path
+        rel = e[3:]
+        if is_work(rel):
+            hits[rel] = mtime(os.path.join(project, rel)) or time.time()
+    # Recent commits on local branches, each "\x01<committer time ISO 8601>" then its files. The
+    # time is compared here, explicitly, rather than filtered by `git log --since`, so it is plain
+    # how the check decides. Merge commits list no files (no diff by default): a merged PR is the
+    # merge, not new work. Local branches, not --all: commits fetched from origin aren't this
+    # session's.
+    log = git(project, "log", "--branches", f"--max-count={RECENT_COMMITS}", "--name-only",
+              "--format=%x01%cI")
+    for block in (log or "").split("\x01")[1:]:
+        lines = block.strip("\n").split("\n")
+        # The hooks run on macOS's system Python (3.9), whose fromisoformat rejects git's "Z"
+        # for UTC. A time that still can't be read counts as new: a guard that can't decide
+        # flags the commit rather than skipping it.
+        try:
+            at = datetime.fromisoformat(lines[0].replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            at = float("inf")
+        if at <= since:
+            continue
+        for rel in lines[1:]:
+            if rel and is_work(rel):
+                hits[rel] = max(hits.get(rel, 0), min(at, time.time()))
+    return sorted(((t, rel) for rel, t in hits.items()), reverse=True)
 
 
 def cmd_start(data):
@@ -121,12 +201,12 @@ def cmd_start(data):
     home = os.path.join(vault, "Home.md")
     log = os.path.join(vault, "Workflow", "Session Log.md")
     try:
-        now = section(open(home, encoding="utf-8").read(), "## Now")
+        now = section(read_text(home), "## Now")
     except OSError:
         print(f"[strata] Vault not found at {vault}. Set STRATA_VAULT in .claude/settings.local.json.")
         return
     try:
-        last = last_log_entry(open(log, encoding="utf-8").read())
+        last = last_log_entry(read_text(log))
     except OSError:
         last = "(no Session Log yet)"
     print("## Strata vault context (auto-loaded at session start)\n")
@@ -178,7 +258,7 @@ def append_ai_log(vault, project, hits, reason):
     """Declare this session in the AI Use Log (COMP6013 requires every use to be declared)."""
     path = os.path.join(vault, "Dissertation", "AI Use Log.md")
     try:
-        text = open(path, encoding="utf-8").read()
+        text = read_text(path)
     except OSError:
         return
     if AI_MARK not in text:
@@ -214,7 +294,7 @@ def cmd_end(data):
     append_ai_log(vault, project, hits, data.get("reason", "exit"))
     log = os.path.join(vault, "Workflow", "Session Log.md")
     try:
-        text = open(log, encoding="utf-8").read()
+        text = read_text(log)
     except OSError:
         return
     names = ", ".join(f"`{h[1]}`" for h in hits[:8]) + (f" (+{len(hits) - 8} more)" if len(hits) > 8 else "")
