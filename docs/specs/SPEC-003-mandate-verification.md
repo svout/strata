@@ -19,7 +19,7 @@ adr:
   - ADR-130
 created: 2026-11-20
 ---
-<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: 6a15b5b4ad979592a4112023bd74b7bff44f5e25fce3d85fd3dc61bcd5b4cdf2 | content-sha256: ac2875aca76fda50a3ba5853c175416f37dde01a0ffd96c386ed14f62b5e3dee -->
+<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: 712ff18efec568136c73ae86bd7dda648c44bafbeebb5eb7bc0f1a131da6c5c4 | content-sha256: 760390d3e921432ab97d9eca0e4bdd9aa26056a1ef3148a95be6555575846742 -->
 
 # SPEC-003 Mandate Verification
 
@@ -200,6 +200,7 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
       - **Cause:** each test gets a fresh client with no connections, and Redis had become ready a second before. Each of the 32 claims dialed a new connection inside `Claim`'s 50 ms. go-redis dials on a background context but the caller waits only until its own deadline (`internal/pool/pool.go` `queuedNewConn`, v9.22.0), and the new connection's handshake runs on the caller's context.
       - **Confirmed locally:** with a dialer slowed to 60 ms, a cold pool sheds all 32 and a warmed pool sheds none. Inferred, not measured: CI's actual dial times.
       - **Fix (Ivan):** the test is split. `TestCheckCart_ConcurrentClaimOnce` warms a pool of 64 first (checked) and keeps the strict 1 + 31. The new `TestCheckCart_BurstShedsAsUnavailable` pins the shedding on purpose, for a cold dial and for pool waiting (pool 4, 10 ms per command): at most one accepted, every other a replay or unavailable, at least one unavailable. The 50 ms budget is unchanged: it exists so a stalled Redis can't eat the request deadline. Mutants red: fail open; unavailable reported as replay; a warm loop opening fewer connections than it checks for.
+      - **Second CI run (2026-12-31): the warm-up's own guard fired.** "warm: 31 connections in the pool, want at least 32". 32 concurrent PINGs don't guarantee 32 distinct connections: one that finishes first returns its connection and a later one reuses it. `warmPool` now holds each connection (`rdb.Conn()`) until all n are open, then returns them; go-redis's `StickyConnPool.freeConn` puts a healthy one back with `Put`. It checks `IdleConns ≥ n`. Mutant red: releasing each connection before opening the next leaves 1 idle, and the count catches it. The guard reported that it couldn't do its job, rather than letting the burst dial again.
       - **Production consequence, a capacity characteristic, not a bug:** a burst that needs new connections (gateway start, or after go-redis closes connections idle for 30 min) or more connections than the pool has gets claims refused as unavailable. The path fails closed, so legitimate payments are refused. The rule is now in `gateway/CLAUDE.md`, with the 10b-i instance; the decision is subtask 5's; P6 measures it.
 - [x] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
   - **Semantic comparison of two parsed mandates, field by field, not canonicalisation** (open question 1, consequence 1).

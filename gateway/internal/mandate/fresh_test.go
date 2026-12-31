@@ -430,25 +430,35 @@ func claimBurst(t *testing.T, store *idem.RedisNonces) (ok, replayed, unavailabl
 
 // warmPool opens n connections on rdb and leaves them idle in its pool, under
 // a deadline far longer than redisCallTimeout. The dials and handshakes then
-// happen here, not inside a claim's 50 ms. go-redis keeps idle connections
-// (MaxIdleConns 0 closes none; ConnMaxIdleTime is 30 min), and the count is
-// checked, so a pool that dropped them fails here rather than letting the
-// burst dial again.
+// happen here, not inside a claim's 50 ms.
+//
+// Each connection is held (rdb.Conn) until all n are open, so they are n
+// distinct connections. Concurrent PINGs don't guarantee that: a PING that
+// finishes first returns its connection, and a later one reuses it instead of
+// dialing (in CI that warmed 31 of 32, caught by the count below). Conn.Close
+// puts a healthy connection back in rdb's pool (go-redis StickyConnPool
+// freeConn). go-redis keeps idle connections (MaxIdleConns 0 closes none;
+// ConnMaxIdleTime is 30 min), and the count is checked, so a pool that dropped
+// them fails here rather than letting the burst dial again.
 func warmPool(t *testing.T, rdb *redis.Client, n int) {
 	t.Helper()
-	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	held := make([]*redis.Conn, 0, n)
 	for range n {
-		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			if err := rdb.Ping(ctx).Err(); err != nil {
-				t.Errorf("warm: %v", err)
-			}
-		})
+		cn := rdb.Conn()
+		held = append(held, cn)
+		if err := cn.Ping(ctx).Err(); err != nil {
+			t.Fatalf("warm: %v", err)
+		}
 	}
-	wg.Wait()
-	if got := int(rdb.PoolStats().TotalConns); got < n {
-		t.Fatalf("warm: %d connections in the pool, want at least %d", got, n)
+	for _, cn := range held {
+		if err := cn.Close(); err != nil {
+			t.Fatalf("warm: return connection: %v", err)
+		}
+	}
+	if got := int(rdb.PoolStats().IdleConns); got < n {
+		t.Fatalf("warm: %d idle connections in the pool, want at least %d", got, n)
 	}
 }
 
