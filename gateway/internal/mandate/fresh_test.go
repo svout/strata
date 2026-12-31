@@ -604,5 +604,5 @@ func BenchmarkCheckCart(b *testing.B) {
 		}
 	}
 	b.StopTimer()
-	reportLatency(b, "", lat)
+	testutil.ReportLatency(b, "", lat)
 }

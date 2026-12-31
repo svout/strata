@@ -28,7 +28,7 @@ import (
 	"github.com/svout/strata/gateway/internal/testutil"
 )
 
-var schemaTables = []string{"accounts", "payments", "ledger_entries", "idempotency_keys", "fake_rail_operations"}
+var schemaTables = []string{"accounts", "payments", "ledger_entries", "idempotency_keys", "fake_rail_operations", "decisions"}
 
 // schemaRelations is every table and index the migrations create; to_regclass
 // (tableExists) finds indexes as well as tables.
@@ -127,8 +127,8 @@ func TestLatestVersion(t *testing.T) {
 	for _, src := range p.ListSources() {
 		want = max(want, src.Version)
 	}
-	if got := store.LatestVersion(); got != want || want < 7 {
-		t.Errorf("LatestVersion = %d, want %d (goose's sources, at least 7)", got, want)
+	if got := store.LatestVersion(); got != want || want < 8 {
+		t.Errorf("LatestVersion = %d, want %d (goose's sources, at least 8)", got, want)
 	}
 	if got, err := store.SchemaVersion(testContext(t), sqlDB(t, pool)); err != nil || got != want {
 		t.Errorf("a migrated database's SchemaVersion = %d, %v; want %d", got, err, want)
@@ -186,7 +186,7 @@ func TestSchemaVersion_UnreachableHidesDSN(t *testing.T) {
 // Down past 00005 refuses to discard postings: once a ledger entry
 // references a seeded clearing account, deleting it fails on the foreign key
 // and the migration rolls back, leaving the schema at version 5. (Down runs
-// newest first, so 00007 and 00006 have already been rolled back by then;
+// newest first, so 00008 to 00006 have already been rolled back by then;
 // only 00005's own transaction is undone.)
 func TestDownKeepsClearingAccountsWithEntries(t *testing.T) {
 	t.Parallel()
