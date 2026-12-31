@@ -105,11 +105,11 @@ func (v *Verifier) key(kid string) (ed25519.PublicKey, uuid.UUID, bool) {
 
 // Signed is what verification establishes about a mandate, beyond its
 // content: which key signed it, the agent that owns that key, and the digest
-// of its payload bytes as received (ADR-130 §2). Subtask 4 is to compare a
-// cart's IntentDigest against its intent's Signed().Digest, and AgentID
-// against the intent's agent_id (ADR-130 §4). AgentID already scopes the
-// cart's nonce (fresh.go). It comes from the verifier's key record, not the payload
-// (TestVerify_AgentFromKeyNotPayload).
+// of its payload bytes as received (ADR-130 §2). checkChain (chain.go)
+// compares a cart's IntentDigest against its intent's Signed().Digest, and
+// the cart's AgentID against the intent's agent_id (ADR-130 §4). AgentID
+// also scopes the cart's nonce (fresh.go). It comes from the verifier's key
+// record, not the payload (TestVerify_AgentFromKeyNotPayload).
 type Signed struct {
 	KeyID   string
 	AgentID uuid.UUID
