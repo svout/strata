@@ -9,14 +9,26 @@
 // those payload bytes as received. The rule is that they are verified before
 // they are parsed, and never re-serialised for verification, so there is no
 // canonical form and nothing to canonicalise. Verifier.VerifyIntent and
-// VerifyCart are the package's only exported functions that produce an
-// Intent or Cart from bytes (TestExportedAPI_OnlyVerifyParses), and they
-// parse only a payload whose signature has verified (TestVerify_BeforeParse).
-// The types themselves are plain structs: code that decodes bytes into them
-// itself, with encoding/json, bypasses verification, so nothing outside this
-// package may. A mandate's digest is the
-// SHA-256 of the same received bytes (Signed.Digest); a cart's intent_digest
-// is its intent's digest, which commits the cart to one exact signed intent.
+// VerifyCart are the package's only exported functions that produce a
+// mandate from bytes (TestExportedAPI_OnlyVerifyParses), and they parse only
+// a payload whose signature has verified (TestVerify_BeforeParse).
+//
+// What they return, VerifiedIntent and VerifiedCart, has no exported fields
+// and is read through value-receiver getters, so code elsewhere can't build
+// one with content, assign to its fields, or decode bytes into one with
+// encoding/json (TestVerified_*; package unsafe is out of scope). The rule for a getter: one that returns a
+// slice, map or pointer returns a copy, so the held mandate keeps matching
+// the signed bytes whatever a caller does with the result
+// (TestVerified_ReferenceGettersCopy). The zero value is the one thing code
+// elsewhere can still write; its ok flag is unset, and each consumer in this
+// package must refuse it, with its own test (the first is SPEC-003 subtask
+// 3's nonce check). Code elsewhere is meant to receive the result of this
+// package's checks, not a bare verified value; that is subtask 5's, and
+// until then these types' visibility is provisional (see VerifiedIntent).
+//
+// A mandate's digest is the SHA-256 of the same received bytes
+// (Signed().Digest); a cart's intent_digest is its intent's digest, which
+// commits the cart to one exact signed intent.
 //
 // The header is pinned: alg must be exactly "EdDSA" (Ed25519), so a missing
 // alg, "none" or any other value is rejected; kid is required, 1 to 64 bytes

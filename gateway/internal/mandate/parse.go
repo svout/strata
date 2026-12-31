@@ -50,24 +50,24 @@ func unmarshalID(data []byte, id *uuid.UUID) error {
 // (ADR-130). VerifyIntent and VerifyCart call them after they verify
 // (TestVerify_BeforeParse), and are the only exported way to reach them
 // (TestExportedAPI_OnlyVerifyParses).
-func parseIntent(payload []byte) (Intent, error) {
-	var m Intent
+func parseIntent(payload []byte) (intent, error) {
+	var m intent
 	if err := decode(payload, TypeIntent, &m); err != nil {
-		return Intent{}, err
+		return intent{}, err
 	}
 	if err := m.validate(); err != nil {
-		return Intent{}, err
+		return intent{}, err
 	}
 	return m, nil
 }
 
-func parseCart(payload []byte) (Cart, error) {
-	var m Cart
+func parseCart(payload []byte) (cart, error) {
+	var m cart
 	if err := decode(payload, TypeCart, &m); err != nil {
-		return Cart{}, err
+		return cart{}, err
 	}
 	if err := m.validate(); err != nil {
-		return Cart{}, err
+		return cart{}, err
 	}
 	return m, nil
 }
@@ -140,7 +140,7 @@ func prescan(payload []byte) error {
 // validate checks each member's value. Times only need a positive issue time
 // before the expiry here: how long a mandate may live, and the clock skew
 // allowed, are SPEC-003 subtask 3's constants.
-func (m Intent) validate() error {
+func (m intent) validate() error {
 	switch {
 	case m.MandateID == uuid.Nil:
 		return &FieldError{"mandate_id"}
@@ -164,7 +164,7 @@ func (m Intent) validate() error {
 	return nil
 }
 
-func (m Cart) validate() error {
+func (m cart) validate() error {
 	switch {
 	case m.MandateID == uuid.Nil:
 		return &FieldError{"mandate_id"}
