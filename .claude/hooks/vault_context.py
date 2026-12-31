@@ -14,6 +14,12 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "d
              ".obsidian", ".trash", ".claude", "_archive", ".pytest_cache", ".mypy_cache", ".ruff_cache",
              "coverage", ".cache"}
 RECORD_FILES = {"Session Log.md", "Home.md"}  # updating these is "recording", not "work"
+# Generated one-way exports of vault notes (`make export-docs`). /wrap-up writes the Session Log
+# and then exports, so an export is always newer than the log and was flagged as unrecorded work
+# after every wrap-up (the 2026-12-30 14:05 entry; the prompt reminder firing on every message).
+# An export is evidence an export ran, never of unrecorded work; check-docs guards it against hand
+# edits. Only these two directories: any other file, committed or not, still counts as work.
+GENERATED_DIRS = ("docs/specs/", "docs/adr/")
 LOG_MARK = "%% entries below, newest first — hooks insert here %%"
 AI_MARK = "%% ai-log entries below, newest first — hooks insert here %%"
 
@@ -68,7 +74,9 @@ def last_log_entry(log_text):
 
 
 def changed_since(root, since):
-    """Work files modified after `since` (excluding record files). Returns [(mtime, relpath)] newest first."""
+    """Work files modified after `since` (excluding record files and generated exports).
+
+    Returns [(mtime, relpath)] newest first."""
     hits = []
     for d, dirs, files in os.walk(root):
         dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
@@ -76,12 +84,15 @@ def changed_since(root, since):
             if f in RECORD_FILES or f == ".DS_Store":
                 continue
             p = os.path.join(d, f)
+            rel = os.path.relpath(p, root)
+            if rel.replace(os.sep, "/").startswith(GENERATED_DIRS):
+                continue
             try:
                 m = os.path.getmtime(p)
             except OSError:
                 continue
             if m > since:
-                hits.append((m, os.path.relpath(p, root)))
+                hits.append((m, rel))
     return sorted(hits, reverse=True)
 
 
