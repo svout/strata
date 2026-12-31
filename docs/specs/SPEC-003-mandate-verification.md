@@ -19,7 +19,7 @@ adr:
   - ADR-130
 created: 2026-11-20
 ---
-<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: cbfa8ffb5dc255a6b75f7479fcf1d41375d5892199452c4f126e2e472a6213c8 | content-sha256: d43bcd9eb7eca30ec15f3dcf6ee76230a3b4ce6a435db418f12236403f0e5cf6 -->
+<!-- DO NOT EDIT: exported from vault "Specs/SPEC-003 Mandate Verification.md" by make export-docs | source-sha256: 2fb7a49928d41217bb9a0f078fda79f5f709836f7efc2ee8ab15275fad0830c8 | content-sha256: f4ce8322f8448c51600b14c622ed02d261874ef4e69d235c701b48f3012d1495 -->
 
 # SPEC-003 Mandate Verification
 
@@ -43,6 +43,14 @@ P1 moves money correctly but asks no questions: anyone who can reach `POST /v1/p
 Each maps to at least one automated test in CI unless marked *local*.
 
 - [ ] **AC1 Subset:** a cart mandate that is not a subset of its intent mandate is always rejected, with a reason code naming the field that failed. (Threat model attack 1.)
+  - **Not ticked (Ivan, 2026-12-31, at 4's planning): met at mandate level, not yet on the payment path.** Same pattern as AC2/AC4.
+    - *Met at 4:*
+      - `checkChain` refuses each of the eight checks with its own fixed-text sentinel naming the field (`TestCheckChain_EachCheckRefuses`, 11 subtests, including the boundaries amount = max, second payee, expiry = intent's);
+      - the error is the bare sentinel (`TestCheckChain_ReturnsBareSentinels`);
+      - `ok` unset on either value is refused (`TestCheckChain_NotVerifiedRefused`);
+      - order is pinned: digest first absolutely (`TestCheckChain_DigestReportedFirst`), authority before body agent (`TestCheckChain_UnauthorisedKeyReportedFirst`), currency before amount (`TestCheckChain_CurrencyBeforeAmount`);
+      - the committed vectors are a bound pair (`TestCheckChain_CommittedJWSVectors`).
+    - *Remaining, subtask 5:* the payment-path wiring and the reason-code mapping.
 - [ ] **AC2 Replay:** a replayed mandate never succeeds twice, including under concurrent submission of the same nonce. (Attack 2.)
   - **Not ticked (Ivan, 2026-12-31, 3b decision 3): met at mandate level, not yet on the payment path.**
     - *Met at 3b:*
@@ -187,16 +195,43 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
       - Run subtask 4's subset and binding checks **before** `checkCart`, or a cart they refuse uses up its nonce.
       - Map `ErrReplayed`, `ErrNonceStoreUnavailable` and a ctx error to distinct outcomes.
       - Wire one shared client (`ContextTimeoutEnabled`) into `NewRedisNonces`.
-- [ ] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
+- [x] 4. Cart ⊆ intent subset check, with the failing field named in the reason code (AC1).
   - **Semantic comparison of two parsed mandates, field by field, not canonicalisation** (open question 1, consequence 1).
   - **Binding checks (Ivan, 2026-11-26; ADR-130).** `intent_digest` binds the cart to the exact signed intent bytes, so a cart can't be paired with a different version of its intent. But the digest binds **content, not the actor**: a cart signed by agent B could reference agent A's intent by digest. So this step also checks, each with its own reason code and a test that fails when the check is removed:
     1. **The key that signed the cart belongs to the agent named in the intent.** This is the real authority check. The cart's `agent_id` is defence in depth: it must equal both the signing key's owner and the intent's `agent_id`.
     2. Cart `amount` ≤ intent `max_amount`.
     3. Cart `currency` = intent `currency` (otherwise a cart in a weaker currency runs against a GBP ceiling).
     4. Cart `payee_account_id` ∈ intent `payees`.
-    5. **The effective expiry is the earlier of the two,** computed once as a derived value (`min(intent.expires_at, cart.expires_at)`) and checked once, not two independent checks (the open-question-3 lesson).
+    5. **The effective expiry is the earlier of the two,** ~~computed once as a derived value (`min(intent.expires_at, cart.expires_at)`) and checked once~~, not two independent checks (the open-question-3 lesson).
+       - **Amended at 4 (Ivan, 2026-12-31): refuse, don't clip.** The chain refuses a cart whose `expires_at` is later than its intent's. Each mandate's own window is checked once, by `checkIntent` and `checkCart` (3b). For a pair the chain accepts, the earlier of the two is therefore the cart's expiry, and no `min()` is computed. Clipping would silently shorten a cart's validity without the agent ever learning its cart was inconsistent with its intent; refusing fails loudly and says what to fix. Pinned by `TestCheckChain_EachCheckRefuses` ("cart expires with the intent", "cart outlives the intent by 1 s"). ADR-130 consequence "Built at SPEC-003 subtask 4".
   - **Takes `VerifiedIntent` and `VerifiedCart`, and refuses either with `ok` unset,** with its own test (3a). Per-mandate expiry is 3b's; this step adds the relationship (cart expiry no later than intent expiry) on top of it, not instead (decision 5 at 3b).
+  - **Decisions at planning (Ivan, 2026-12-31, "go" with five additions):**
+    1. **`intent_digest` is checked first, as the precondition:** until it holds, the cart hasn't committed to this intent, and every later check compares against an intent it never referenced. A plain comparison is correct: both sides arrive with the request, so there is no secret to leak.
+    2. **Unexported `checkChain`,** as in 3b, until 5 designs the post-check type. AC1 not ticked.
+    3. **Plain fixed-text sentinels, for redaction first:** a field-error type invites carrying the offending value, and mandate content must not reach error text (AC6). The closed set for 5's mapping is secondary.
+    4. **Expiry stated precisely:** see bullet 5's amendment.
+    5. **Deferred:** who signed the intent (subtask 8, with key ownership); the composed check-then-claim function (subtask 5); cart `issued_at` ≥ intent `issued_at`, recorded under subtask 8 as a required check with its trigger.
+    - Order of 2 before 3: an unauthorised key reports the authority error even if the body copies the intent's agent; reversed, it would read as a body inconsistency.
+  - **As built (2026-12-31):**
+    - New `gateway/internal/mandate/chain.go`: unexported `checkChain(in VerifiedIntent, c VerifiedCart) error`. It is pure: no store, ctx or clock. Order: (0) `ok` → (1) `intent_digest` = hex of `in.Signed().Digest` → (2) `c.Signed().AgentID` = intent `agent_id` → (3) cart `agent_id` = its signer → (4) currency → (5) amount ≤ `max_amount` (inclusive, int64 minor units) → (6) payee ∈ `payees` → (7) cart `expires_at` ≤ intent `expires_at` (inclusive).
+    - Seven fixed-text sentinels in `mandate.go`: `ErrIntentDigestMismatch`, `ErrAgentNotAuthorised`, `ErrCartAgentMismatch`, `ErrCurrencyMismatch`, `ErrAmountExceedsMax`, `ErrPayeeNotAllowed`, `ErrCartOutlivesIntent` (an additive Registry interface change, approved at planning). `doc.go` has a "Chain binding" section, and the stale "subtask 4 doesn't exist yet" comments in `fresh.go`/`verify.go` were reworded.
+    - New `chain_test.go`: variants of the committed vectors are edited and re-signed in the test with the TEST-ONLY keys. Nothing was added to `testdata/`.
+    - 7 files, as planned.
+  - **Verify (2026-12-31):** `make lint test-cold` green (run again after the review fixes). Scoped `mandate` with `-race`: 145 PASS, 0 skips (Redis tests ran via testcontainers).
+    - **Mutants:** 22, each red on a named test: each check removed; only one `ok` checked (×2); `>`→`>=` on amount and expiry; first payee only; the sentinel wrapped with its value; 2↔3 and 4↔5 swapped; check 1 moved after each of checks 2–7 (6, added at review S2).
+    - **Bench** (throwaway, via `-overlay`, not in the repo; Apple M5): `checkChain` 40–45 ns/op, 2 allocs (the hex encode). Local figure only, not AC7's.
+  - **Review (2026-12-31):** 0 blockers, 4 shoulds, 4 nits. All applied (Ivan).
+    - **S2:** nothing pinned "digest first": moving check 1 to the end stayed green. Ivan strengthened the proposed test: a pair that fails *every* check at once, so the test pins the position absolutely, not relative to one neighbour (`TestCheckChain_DigestReportedFirst`).
+    - **S1:** a wrong "why" in a test comment (zero values would have gone red, for the wrong reason).
+    - **S3:** three comments described 5's wiring in the present tense; now conditional.
+    - **S4:** §4(v) realised as a refusal, recorded in ADR-130 and bullet 5 above.
+    - **N1:** edits captured the parent `t`, so a failed edit reported "FailNow on a parent" instead of the missing string. Now each subtest passes its own `t`, demonstrated with a broken edit.
+    - **N2:** the comparison's reason is now the canonical-form rule (`unmarshalID`, `validCurrency`, `validDigest`).
+    - **N3, N4:** test citation, line wrap.
+  - **AC mapping:** AC1 met at mandate level, not ticked (decision 2); recorded under AC1.
+  - **⚠ For subtask 5:** run verify → `checkIntent` → `checkChain` → `checkCart`, the claim last, so a cart the chain refuses never uses up its nonce. Map each chain sentinel to its own reason code.
 - [ ] 5. `decisions` record and the closed reason-code set; wired into the payment path so a refusal is recorded and a payment is not created. Fail-closed behaviour and its distinct codes (AC5). Log canary test (AC6).
+  - **Order (from 3b and 4, Ivan, 2026-12-31):** verify → `checkIntent` → `checkChain` → `checkCart`. The nonce claim is last, so a cart refused by any earlier check never uses up its nonce. Each of `checkChain`'s seven sentinels gets its own reason code (AC1).
   - **Outside consumers get a post-check type, not a bare `Verified*`** (Ivan, 2026-12-31, at 3a): decide the mechanism here, and whether `VerifiedIntent`/`VerifiedCart` stay exported (see 3a's ⚠).
   - **Append-only from day one** (open question 5): no updates, no deletes, enforced by the package that owns the table. **No `prev_hash` or `seq` columns:** P5 adds the chain columns in its own migration, which is only meaningful because the rows underneath were never mutable.
 - [ ] 6. Wire the console's Decisions screen and detail drawer to the real gateway for this path only; update the prototype notice's positive list (AC9).
@@ -205,6 +240,8 @@ Each ≤ 1 day, one session, leaves the build green. See Strata/Workflow/Step Lo
 
 **Completing P2 (subtasks 8 onward).**
 - [ ] 8. Agent registry: registration and key storage, replacing the hard-coded key from subtask 2.
+  - **Required check, triggered here (Ivan, 2026-12-31, at 4): cart `issued_at` ≥ intent `issued_at`.** It is unexploitable while one key signs both mandates. It stops being unexploitable once this subtask lets the intent be signed by the user and the cart by the agent: a user authorising spending from tomorrow could have an agent present a cart today, and nothing would catch it. Deferring was safe until now because 3b's not-yet-valid check on the intent itself (`checkIntent`) refuses an intent whose `issued_at` is more than `ClockSkew` in the future, which limits the damage. Add it to `checkChain` with its own sentinel and boundary tests.
+  - **Also decide here:** who may sign an intent (whether its `Signed().AgentID` must equal its `agent_id`, or a payer key signs it). Deferred from 4.
 - [ ] 9. Key rotation and the revocation list (AC10).
 - [ ] 10. Merchant identity binding (AC11, attack 4).
 - [ ] 11. Category scope in the intent mandate (AC12, attack 6).
