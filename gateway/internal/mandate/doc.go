@@ -45,6 +45,22 @@
 // reported as "it was not authorised" (SPEC-003 AC3). A header that breaks
 // the rules above is ErrMalformed, whatever it was signed with.
 //
+// # Freshness and replay (SPEC-003 3b)
+//
+// A verified mandate must also be usable now. Each type has a maximum
+// lifetime (IntentMaxLifetime, CartMaxLifetime), and is accepted from
+// issued_at - ClockSkew to expires_at + ClockSkew inclusive
+// (TestCheck_WindowBoundaries). Only a cart's nonce is single-use: an intent
+// is a permission, not an effect, so it claims nothing (ADR-130 §5). A cart's
+// nonce is claimed after checkCart's window checks, so a cart refused by them
+// doesn't use it up (TestCheckCart_RefusedCartClaimsNothing). It is scoped to the
+// agent that owns the signing key, not to the payload's agent_id
+// (TestCheckCart_NonceScopedByKeyAgent), and kept for NonceRetention, which
+// is the longest window plus a margin for the gap between the gateway's clock
+// and Redis's TTL (TestCheckCart_RetentionCoversWindow). A store that can't answer refuses
+// the cart with ErrNonceStoreUnavailable, kept apart from ErrReplayed
+// (SPEC-003 AC5).
+//
 // # Parsing
 //
 // The parsed form is strict, so the bytes have one meaning: duplicate

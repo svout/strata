@@ -94,7 +94,7 @@ test-cold: ## Run every test with the Go test cache off (the gate: /verify and C
 # needs no Docker). Output is also saved to bench-<sha>.txt for benchstat.
 # bench_go takes the bench flags, then the package.
 bench_go = (cd gateway && GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -run '^$$' -timeout 60m $(1) $(2))
-bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps) and mandate verification; needs Docker
+bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps) and mandate verification and freshness; needs Docker
 	@docker info >/dev/null 2>&1 || { echo "Docker is not running: start Docker Desktop" >&2; exit 1; }
 	@if [ -n "$$(git status --porcelain -- gateway Makefile)" ]; then echo "bench: gateway/ or Makefile has uncommitted changes; commit first so the SHA matches" >&2; exit 1; fi
 	@out=bench-$$(git rev-parse --short HEAD).txt; { \
@@ -109,6 +109,7 @@ bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/inter
 	  $(call bench_go,-bench '^BenchmarkCreatePaymentContended$$' -benchtime 200x -count 3,./internal/payments); \
 	  $(call bench_go,-bench '^BenchmarkCreatePaymentConcurrentSettled$$' -benchtime 200x -count 3,./internal/payments); \
 	  $(call bench_go,-bench '^BenchmarkVerifyCart$$' -count 5,./internal/mandate); \
+	  $(call bench_go,-bench '^BenchmarkCheckCart$$' -benchtime 2000x -count 5,./internal/mandate); \
 	} 2>&1 | tee "$$out"; echo "saved $$out"
 
 dev: ## Start the local stack (gateway, PostgreSQL 16, Redis 7) and wait until /readyz is 200

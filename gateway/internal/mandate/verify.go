@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
+
+	"github.com/google/uuid"
 )
 
 // A mandate arrives as a JWS in compact serialisation:
@@ -61,37 +63,57 @@ var (
 // verdict on a mandate.
 var errBadVerifierKey = errors.New("mandate: verifier key or kid not valid")
 
-// Verifier checks mandates signed with one Ed25519 key. It is the slice's
-// single hard-coded key (SPEC-003 subtask 2); subtask 8's agent registry
-// replaces it with a lookup by kid. A key lookup interface isn't introduced
-// now, because its shape (context, the "key store unavailable" error of
-// AC5, the key's owning agent) belongs to that design.
+// Verifier checks mandates signed with one Ed25519 key, owned by one agent.
+// It is the slice's single hard-coded key (SPEC-003 subtask 2); subtask 8's
+// agent registry replaces it with a lookup by kid. A key lookup interface
+// isn't introduced now, because its shape (context, the "key store
+// unavailable" error of AC5) belongs to that design. The lookup itself is
+// already one function, key, so subtask 8 replaces key's body and gives it a
+// context and an error, and its one call site in verify follows.
 //
 // The zero Verifier holds no key and rejects every mandate: one that gets as
 // far as the key check is refused with ErrUnknownKey, since no valid kid is
 // empty (TestVerify_ZeroVerifierRejects).
 type Verifier struct {
-	kid string
-	pub ed25519.PublicKey
+	kid   string
+	pub   ed25519.PublicKey
+	agent uuid.UUID
 }
 
-// NewVerifier returns a Verifier for one key. It refuses a public key of the
-// wrong length here, where it is a configuration error, because
-// ed25519.Verify panics on one.
-func NewVerifier(kid string, pub ed25519.PublicKey) (*Verifier, error) {
-	if !validKid(kid) || len(pub) != ed25519.PublicKeySize {
+// NewVerifier returns a Verifier for one key and the agent that owns it. It
+// refuses a public key of the wrong length here, where it is a configuration
+// error, because ed25519.Verify panics on one. It refuses uuid.Nil as the
+// agent, because the nonce check scopes by the owning agent, and agents with
+// no owner set would all share one nonce namespace.
+func NewVerifier(kid string, pub ed25519.PublicKey, agent uuid.UUID) (*Verifier, error) {
+	if !validKid(kid) || len(pub) != ed25519.PublicKeySize || agent == uuid.Nil {
 		return nil, errBadVerifierKey
 	}
-	return &Verifier{kid: kid, pub: bytes.Clone(pub)}, nil
+	return &Verifier{kid: kid, pub: bytes.Clone(pub), agent: agent}, nil
+}
+
+// key looks up a kid: its public key and the agent that owns it. The owner
+// comes from the key record, never from a mandate's payload, so it says who
+// signed, not who the signer claims to be (ADR-130 §4(i), §5). With one
+// hard-coded key it returns one value; subtask 8 makes it a registry lookup.
+func (v *Verifier) key(kid string) (ed25519.PublicKey, uuid.UUID, bool) {
+	if kid != v.kid {
+		return nil, uuid.Nil, false
+	}
+	return v.pub, v.agent, true
 }
 
 // Signed is what verification establishes about a mandate, beyond its
-// content: which key signed it, and the digest of its payload bytes as
-// received (ADR-130 §2). A cart's IntentDigest is compared against its
-// intent's Signed().Digest (SPEC-003 subtask 4).
+// content: which key signed it, the agent that owns that key, and the digest
+// of its payload bytes as received (ADR-130 §2). Subtask 4 is to compare a
+// cart's IntentDigest against its intent's Signed().Digest, and AgentID
+// against the intent's agent_id (ADR-130 §4). AgentID already scopes the
+// cart's nonce (fresh.go). It comes from the verifier's key record, not the payload
+// (TestVerify_AgentFromKeyNotPayload).
 type Signed struct {
-	KeyID  string
-	Digest [sha256.Size]byte
+	KeyID   string
+	AgentID uuid.UUID
+	Digest  [sha256.Size]byte
 }
 
 // VerifyIntent verifies an intent mandate's signature and only then parses
@@ -158,7 +180,8 @@ func (v *Verifier) verify(compact []byte) ([]byte, Signed, error) {
 	if err != nil {
 		return nil, Signed{}, err
 	}
-	if kid != v.kid {
+	pub, agent, ok := v.key(kid)
+	if !ok {
 		return nil, Signed{}, ErrUnknownKey
 	}
 
@@ -171,7 +194,7 @@ func (v *Verifier) verify(compact []byte) ([]byte, Signed, error) {
 		return nil, Signed{}, ErrBadSignature
 	}
 	signingInput := compact[:len(hSeg)+1+len(pSeg)]
-	if !ed25519.Verify(v.pub, signingInput, sig) {
+	if !ed25519.Verify(pub, signingInput, sig) {
 		return nil, Signed{}, ErrBadSignature
 	}
 
@@ -181,7 +204,7 @@ func (v *Verifier) verify(compact []byte) ([]byte, Signed, error) {
 	if err != nil {
 		return nil, Signed{}, ErrMalformed
 	}
-	return payload, Signed{KeyID: kid, Digest: sha256.Sum256(payload)}, nil
+	return payload, Signed{KeyID: kid, AgentID: agent, Digest: sha256.Sum256(payload)}, nil
 }
 
 // parseHeader decodes and checks the protected header, returning its kid.
