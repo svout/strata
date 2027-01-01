@@ -1,6 +1,18 @@
-// Package idem owns the idempotency_keys table: it claims an
-// Idempotency-Key for a request and stores the response, so a retry of the
-// same request gets the same answer instead of a second effect.
+// Package idem claims a value once, inside the caller's transaction. It owns
+// two tables that share that mechanism and nothing else:
+//   - idempotency_keys: it claims an Idempotency-Key for a request and stores
+//     the response, so a retry of the same request gets the same answer
+//     instead of a second effect (ADR-118);
+//   - cart_nonces: it claims a cart mandate's nonce for its agent, so the
+//     same cart can't authorise a second payment (nonce.go; ADR-131).
+//
+// The guarantees differ (one replays an answer, the other refuses a replay),
+// and what a nonce's scope is belongs to package mandate; what they share is
+// a unique row committed with the effect, or rolled back with it. That shared
+// mechanism is the package's scope, and the name is kept for the first table
+// (Ivan, 2027-01-01). A third, unrelated claim table means renaming the
+// package to what it now holds, not adding the table here: "that's where
+// claims go" is how a package name stops describing its contents.
 //
 // The record commits in the same transaction as the effect it protects
 // (ADR-118): the caller runs one store.Serializable transaction and calls
@@ -12,8 +24,8 @@
 // finds the completed key and replays it.
 //
 // Like ledger, this is a data-layer package (ADR-117): all its SQL is in
-// store.go, it touches idempotency_keys only, and its functions take the
-// caller's pgx.Tx.
+// store.go, it touches idempotency_keys and cart_nonces only, and its
+// functions take the caller's pgx.Tx.
 package idem
 
 import (

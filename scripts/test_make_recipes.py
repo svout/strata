@@ -13,6 +13,7 @@ figure file.
 """
 
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -23,20 +24,28 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The benchmarks `make bench` runs, in order. Pinned so a benchmark dropped
-# from the recipe fails here too.
+# The benchmarks `make bench` runs, in order, each with the package it runs
+# in. Pinned so a benchmark dropped from the recipe fails here too, and so
+# does a line pointing at the wrong package: `go test -bench` on a package
+# without that benchmark runs nothing and exits 0, the silent-guard shape
+# (SPEC-003 5b-i review nit 5; Ivan, 2027-01-01).
+# test_each_benchmark_is_defined_in_its_package checks each pair against the
+# source, so the pin can't itself name the wrong package.
 BENCHMARKS = [
-    "BenchmarkCreatePayment",
-    "BenchmarkCreatePaymentSettled",
-    "BenchmarkCreatePaymentContended",
-    "BenchmarkCreatePaymentConcurrentSettled",
-    "BenchmarkVerifyCart",
-    "BenchmarkCheckCart",
-    "BenchmarkInsert",
+    ("BenchmarkCreatePayment", "./internal/payments"),
+    ("BenchmarkCreatePaymentSettled", "./internal/payments"),
+    ("BenchmarkCreatePaymentContended", "./internal/payments"),
+    ("BenchmarkCreatePaymentConcurrentSettled", "./internal/payments"),
+    ("BenchmarkVerifyCart", "./internal/mandate"),
+    ("BenchmarkCheckCart", "./internal/mandate"),
+    ("BenchmarkClaimCartNonceConcurrent", "./internal/idem"),
+    ("BenchmarkInsert", "./internal/decision"),
 ]
+NAMES = [name for name, _ in BENCHMARKS]
 
-# The stub `go`. It logs each `go test` call's -bench pattern and the
-# STRATA_REQUIRE_DOCKER it saw, then fails if its pattern names FAIL_BENCH.
+# The stub `go`. It logs each `go test` call's -bench pattern, its package
+# (the last argument) and the STRATA_REQUIRE_DOCKER it saw, then fails if
+# its pattern names FAIL_BENCH.
 FAKE_GO = textwrap.dedent(
     """\
     #!/usr/bin/env bash
@@ -47,7 +56,7 @@ FAKE_GO = textwrap.dedent(
       if [ "$prev" = -bench ]; then pattern="$a"; fi
       prev="$a"
     done
-    echo "$pattern require_docker=${STRATA_REQUIRE_DOCKER:-unset}" >> "$GO_LOG"
+    echo "$pattern ${@: -1} require_docker=${STRATA_REQUIRE_DOCKER:-unset}" >> "$GO_LOG"
     if [ -n "${FAIL_BENCH:-}" ] && [ "$pattern" = "^${FAIL_BENCH}\\$" ]; then
       echo "--- FAIL: ${FAIL_BENCH} (stub)"
       echo FAIL
@@ -131,7 +140,11 @@ class MakeBenchTest(unittest.TestCase):
         return proc, figures[0].read_text()
 
     def ran(self):
-        return [line.split()[0] for line in self.log.read_text().splitlines()]
+        """The (pattern, package) of each go test call, in order."""
+        return [tuple(line.split()[:2]) for line in self.log.read_text().splitlines()]
+
+    def want(self):
+        return [(f"^{name}$", pkg) for name, pkg in BENCHMARKS]
 
     def test_all_pass_exits_zero(self):
         # The baseline, under the Makefile's own flags: without it, a recipe
@@ -139,31 +152,31 @@ class MakeBenchTest(unittest.TestCase):
         # an -eu breakage (an unset variable) would go unseen.
         proc, figures = self.bench()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.ran(), [f"^{b}$" for b in BENCHMARKS])
+        self.assertEqual(self.ran(), self.want())
         self.assertIn("commit: ", figures)
-        for b in BENCHMARKS:
+        for b in NAMES:
             self.assertIn(f"^{b}$ ran (stub)", figures)
 
     def test_failure_exits_nonzero_and_later_benchmarks_run(self):
         # The second benchmark fails. Both halves are pinned: the exit status
-        # (lost if pipefail goes: tee's 0 would count), and that the five after
+        # (lost if pipefail goes: tee's 0 would count), and that the six after
         # it still ran (lost if the calls are chained with &&). Run in both
         # environments: permissively, so a lost status shows on any Make;
         # under the Makefile's flags, so -e can't end the run early.
-        failing = BENCHMARKS[1]
+        failing = NAMES[1]
         for permissive in (True, False):
             with self.subTest(permissive=permissive):
                 proc, figures = self.bench(fail_bench=failing, permissive=permissive)
                 self.assertNotEqual(proc.returncode, 0, "make bench exited 0 with a failed benchmark")
-                self.assertEqual(self.ran(), [f"^{b}$" for b in BENCHMARKS], "benchmarks after the failure did not run")
+                self.assertEqual(self.ran(), self.want(), "benchmarks after the failure did not run")
                 self.assertIn(f"--- FAIL: {failing} (stub)", figures)
-                self.assertIn(f"^{BENCHMARKS[-1]}$ ran (stub)", figures)
+                self.assertIn(f"^{NAMES[-1]}$ ran (stub)", figures)
                 self.assertIn("at least one benchmark failed", proc.stderr)
 
     def test_last_failure_exits_nonzero(self):
         # A failure in the last call too, so the status isn't only the first
         # failure's by accident. Permissive: the assertion is a lost status.
-        proc, _ = self.bench(fail_bench=BENCHMARKS[-1], permissive=True)
+        proc, _ = self.bench(fail_bench=NAMES[-1], permissive=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(len(self.ran()), len(BENCHMARKS))
 
@@ -175,6 +188,25 @@ class MakeBenchTest(unittest.TestCase):
         self.assertEqual(len(lines), len(BENCHMARKS))
         for line in lines:
             self.assertTrue(line.endswith("require_docker=1"), line)
+
+
+
+class BenchmarkSourceTest(unittest.TestCase):
+    def test_each_benchmark_is_defined_in_its_package(self):
+        # Each pinned (name, package) pair names a benchmark that exists in
+        # that package's test files, so a pin that moved with a wrong
+        # Makefile line, or a renamed benchmark, fails here rather than
+        # running nothing.
+        for name, pkg in BENCHMARKS:
+            with self.subTest(benchmark=name):
+                pkg_dir = REPO / "gateway" / pkg
+                sources = list(pkg_dir.glob("*_test.go"))
+                self.assertTrue(sources, f"{pkg_dir} has no test files")
+                pattern = re.compile(rf"^func {name}\(b \*testing\.B\)", re.MULTILINE)
+                self.assertTrue(
+                    any(pattern.search(f.read_text()) for f in sources),
+                    f"{name} is not defined in {pkg}",
+                )
 
 
 if __name__ == "__main__":

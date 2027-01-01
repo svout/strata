@@ -98,9 +98,13 @@ test-cold: ## Run every test with the Go test cache off (the gate: /verify and C
 # settings (the numbers P6 cites); the two k-sweeps (contended: duplicates of
 # one key; concurrent-settled: distinct keys) at reduced ones (they measure
 # shape). Then mandate verification (SPEC-003 AC7: ns/op plus p50/p99/max;
-# needs no Docker), the cart freshness check (Redis) and the decision insert
+# needs no Docker), the cart freshness check with its nonce claim
+# (PostgreSQL, SPEC-003 5b-i), concurrent claims of distinct cart nonces
+# (retries/claim; ADR-131's young-index risk) and the decision insert
 # (PostgreSQL; SPEC-003 5a). Output is also saved to bench-<sha>.txt for
-# benchstat. bench_go takes the bench flags, then the package.
+# benchstat. bench_go takes the bench flags, then the package; each
+# benchmark's package is pinned in scripts/test_make_recipes.py, because a
+# wrong package runs nothing and exits 0.
 #
 # STRATA_REQUIRE_DOCKER=1, as in test-cold: a benchmark whose testutil
 # container is unreachable would otherwise skip and print no figure for
@@ -122,7 +126,7 @@ test-cold: ## Run every test with the Go test cache off (the gate: /verify and C
 # checks both halves: the exit status, and that later benchmarks still ran.
 bench_go = (cd gateway && STRATA_REQUIRE_DOCKER=1 GOTOOLCHAIN=$(GO_TOOLCHAIN) go test -run '^$$' -timeout 60m $(1) $(2))
 bench_run = { $(call bench_go,$(1),$(2)) 2>&1 | tee -a "$$out"; } || rc=1
-bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps), mandate verification and freshness, and the decision insert; needs Docker
+bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/internal rail, contended and concurrent-settled sweeps), mandate verification and freshness, concurrent cart nonce claims, and the decision insert; needs Docker
 	@docker info >/dev/null 2>&1 || { echo "Docker is not running: start Docker Desktop" >&2; exit 1; }
 	@if [ -n "$$(git status --porcelain -- gateway Makefile)" ]; then echo "bench: gateway/ or Makefile has uncommitted changes; commit first so the SHA matches" >&2; exit 1; fi
 	@set -o pipefail; out=bench-$$(git rev-parse --short HEAD).txt; rc=0; : > "$$out"; \
@@ -140,6 +144,7 @@ bench: ## Benchmark POST /v1/payments (with/without Redis, settled on fake/inter
 	$(call bench_run,-bench '^BenchmarkCreatePaymentConcurrentSettled$$' -benchtime 200x -count 3,./internal/payments); \
 	$(call bench_run,-bench '^BenchmarkVerifyCart$$' -count 5,./internal/mandate); \
 	$(call bench_run,-bench '^BenchmarkCheckCart$$' -benchtime 2000x -count 5,./internal/mandate); \
+	$(call bench_run,-bench '^BenchmarkClaimCartNonceConcurrent$$' -benchtime 200x -count 3,./internal/idem); \
 	$(call bench_run,-bench '^BenchmarkInsert$$' -benchtime 2000x -count 5,./internal/decision); \
 	echo "saved $$out"; \
 	if [ "$$rc" -ne 0 ]; then echo "bench: at least one benchmark failed; its FAIL is in $$out" >&2; fi; \

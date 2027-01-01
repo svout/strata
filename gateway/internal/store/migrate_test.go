@@ -28,7 +28,7 @@ import (
 	"github.com/svout/strata/gateway/internal/testutil"
 )
 
-var schemaTables = []string{"accounts", "payments", "ledger_entries", "idempotency_keys", "fake_rail_operations", "decisions"}
+var schemaTables = []string{"accounts", "payments", "ledger_entries", "idempotency_keys", "fake_rail_operations", "decisions", "cart_nonces"}
 
 // schemaRelations is every table and index the migrations create; to_regclass
 // (tableExists) finds indexes as well as tables.
@@ -63,6 +63,20 @@ func TestUpAppliesSchema(t *testing.T) {
 		if err := pool.QueryRow(ctx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = $1", name).Scan(&def); err != nil || !strings.HasPrefix(def, want) {
 			t.Errorf("%s = %q (%v), want %s...", name, def, err, want)
 		}
+	}
+	// 00009: the cart nonce key is ordered (nonce, agent_id), not the other
+	// way round. Both give the same uniqueness, so only this assertion sees a
+	// reorder: the order is a performance property (random leading column,
+	// inserts spread over leaves; ADR-126, ADR-131), not a correctness one.
+	// And the nonce compares bytewise (COLLATE "C"), not by locale.
+	var pkey, collation string
+	if err := pool.QueryRow(ctx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'cart_nonces_pkey'").Scan(&pkey); err != nil || pkey != "PRIMARY KEY (nonce, agent_id)" {
+		t.Errorf("cart_nonces_pkey = %q (%v), want PRIMARY KEY (nonce, agent_id)", pkey, err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT c.collname FROM pg_attribute a JOIN pg_collation c ON c.oid = a.attcollation
+		WHERE a.attrelid = 'cart_nonces'::regclass AND a.attname = 'nonce'`).Scan(&collation); err != nil || collation != "C" {
+		t.Errorf("cart_nonces.nonce collation = %q (%v), want C", collation, err)
 	}
 	var indexdef string
 	if err := pool.QueryRow(ctx, "SELECT indexdef FROM pg_indexes WHERE indexname = 'idempotency_keys_created_at_idx'").Scan(&indexdef); err != nil || !strings.HasSuffix(indexdef, "(created_at)") {

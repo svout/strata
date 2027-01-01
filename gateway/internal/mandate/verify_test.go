@@ -709,7 +709,9 @@ func TestExportedAPI_OnlyVerifyParses(t *testing.T) {
 		}
 	}
 	slices.Sort(funcs)
-	want := []string{"FieldError.Error", "FieldError.Unwrap", "NewVerifier", "Verifier.VerifyCart", "Verifier.VerifyIntent"}
+	// claimError's two methods are the error interface on checkCart's store
+	// error (SPEC-003 5b-i): no bytes in, nothing parsed.
+	want := []string{"FieldError.Error", "FieldError.Unwrap", "NewVerifier", "Verifier.VerifyCart", "Verifier.VerifyIntent", "claimError.Error", "claimError.Unwrap"}
 	if !slices.Equal(funcs, want) {
 		t.Errorf("exported functions = %v, want %v", funcs, want)
 	}

@@ -55,11 +55,15 @@
 // nonce is claimed after checkCart's window checks, so a cart refused by them
 // doesn't use it up (TestCheckCart_RefusedCartClaimsNothing). It is scoped to the
 // agent that owns the signing key, not to the payload's agent_id
-// (TestCheckCart_NonceScopedByKeyAgent), and kept for NonceRetention, which
-// is the longest window plus a margin for the gap between the gateway's clock
-// and Redis's TTL (TestCheckCart_RetentionCoversWindow). A store that can't answer refuses
-// the cart with ErrNonceStoreUnavailable, kept apart from ErrReplayed
-// (SPEC-003 AC5).
+// (TestCheckCart_NonceScopedByKeyAgent). The claim is a row in the payment's
+// own transaction (idem.NoncesIn, ADR-131; since SPEC-003 5b-i), so a refused
+// or failed payment rolls it back. NonceRetention, the longest window plus a
+// margin for the gap between the gateway's clock and the database's, is the
+// lower bound for the sweep that will remove old rows
+// (TestCheckCart_RetentionCoversWindow). A store that can't answer refuses
+// the cart with its error passed through, never as ErrReplayed (SPEC-003
+// AC5), so a serialization failure reaches store.Serializable
+// (TestCheckCart_StoreErrorPassesThrough).
 //
 // # Chain binding (SPEC-003 4)
 //
