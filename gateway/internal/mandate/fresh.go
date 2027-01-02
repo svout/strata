@@ -2,6 +2,7 @@ package mandate
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,26 +41,32 @@ const (
 )
 
 // retentionMargin is the gap allowed between the clock that measures the
-// window and the one that runs the TTL (review B1; Ivan, 2026-12-31). The
-// window is judged at the caller's now, but the key's TTL starts when the
-// SET lands in Redis. With no margin, a claim at the window's first instant
-// and a replay at its last, the replay's SET landing a few milliseconds
-// later than the first one's had, would find the key gone. Across gateways
-// the gap also includes their clock offset. Assumed: gateways' clocks agree
+// window and the one that stamps the claim (review B1; Ivan, 2026-12-31).
+// The window is judged at the caller's now, but a claimed nonce's row is
+// stamped claimed_at by the database, and the sweep that will remove rows
+// (ADR-131; not built yet) measures their age from that stamp. With no
+// margin, a claim at the window's first instant and a replay at its last
+// could find the row already swept. Across gateways the gap also includes
+// their clock offset. Assumed: gateways' clocks and the database's agree
 // within ClockSkew, and now is read for the decision, not long before it.
+//
+// NonceRetention is therefore the sweep's lower bound: "no sweep may remove
+// a nonce before its acceptance window has closed" (ADR-131). Today nothing
+// deletes a row, so it holds trivially; the sweep must take this constant,
+// not a second one (TestCheckCart_RetentionCoversWindow).
 const retentionMargin = ClockSkew
 
 // skewSeconds is ClockSkew in the mandates' unit, Unix seconds.
 const skewSeconds = int64(ClockSkew / time.Second)
 
-// nonceStore claims a key once. Claim reports true for the first claim of a
-// key, false while that claim is held, and an error when it can't tell.
-// It is an interface so that this package needs no Redis client
-// (gateway/CLAUDE.md: Redis sits behind idem); idem.RedisNonces is the
-// implementation. It is unexported until SPEC-003
-// subtask 5 designs what code outside the package sees.
+// nonceStore claims a cart nonce once for an agent. Claim reports true for
+// the first claim, false while that claim is held, and an error when it
+// can't tell. It is an interface so that this package needs no database
+// driver (ADR-117): idem.NoncesIn(tx) is the implementation, a row in the
+// payment's own transaction (ADR-131). It is unexported until SPEC-003
+// subtask 5c designs what code outside the package sees.
 type nonceStore interface {
-	Claim(ctx context.Context, key string, ttl time.Duration) (claimed bool, err error)
+	Claim(ctx context.Context, agent uuid.UUID, nonce string) (claimed bool, err error)
 }
 
 // checkIntent reports whether a verified intent is usable at now. An intent
@@ -92,17 +99,22 @@ func checkCart(ctx context.Context, store nonceStore, now time.Time, v VerifiedC
 	if err := checkWindow(now, v.m.IssuedAt, v.m.ExpiresAt, CartMaxLifetime); err != nil {
 		return err
 	}
-	claimed, err := store.Claim(ctx, cartNonceKey(v.s.AgentID, v.m.Nonce), NonceRetention)
+	// The nonce is already in its one canonical spelling (validNonce), so two
+	// spellings of one nonce can't make two rows.
+	claimed, err := store.Claim(ctx, v.s.AgentID, v.m.Nonce)
 	if err != nil {
 		// The caller's context ended (client gone, request deadline): that
-		// is the request's failure, not the store's, so it isn't reported as
-		// an outage (review S3; lock.go's Lock does the same). Still a
+		// is the request's failure, not the store's (review S3). Still a
 		// refusal, and ctx.Err()'s text is fixed.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		// Fail closed, and say so: this is unavailability, not a replay.
-		return ErrNonceStoreUnavailable
+		// Fail closed, and pass the store's error through, never as
+		// ErrReplayed: with the claim in the payment's transaction, a
+		// serialization failure (40001) must reach store.Serializable to be
+		// retried, and any other error fails the whole transaction
+		// (gateway/CLAUDE.md, the collapsing rule; ADR-131).
+		return claimError{cause: err}
 	}
 	if !claimed {
 		return ErrReplayed
@@ -110,12 +122,25 @@ func checkCart(ctx context.Context, store nonceStore, now time.Time, v VerifiedC
 	return nil
 }
 
-// cartNonceKey is the store key for a cart nonce. The nonce is already in
-// its one canonical spelling (validNonce), so two spellings of one nonce
-// can't make two keys.
-func cartNonceKey(agent uuid.UUID, nonce string) string {
-	return "cart:" + agent.String() + ":" + nonce
+// claimError is checkCart's error when the nonce store fails. It unwraps to
+// the store's error, so errors.As finds a serialization failure for
+// store.Serializable, but its text is fixed: a network error on a broken
+// connection carries the database's address ("write tcp 10.0.0.7:5432:
+// broken pipe"), and error text is logged verbatim (root CLAUDE.md). Only
+// the SQLSTATE is added, a fixed five-character code, because a log that
+// can't tell a 40001 from a 23514 is no use
+// (TestCheckCart_StoreErrorPassesThrough).
+type claimError struct{ cause error }
+
+func (e claimError) Error() string {
+	var pgErr interface{ SQLState() string }
+	if errors.As(e.cause, &pgErr) {
+		return "mandate: claim cart nonce: SQLSTATE " + pgErr.SQLState()
+	}
+	return "mandate: claim cart nonce failed"
 }
+
+func (e claimError) Unwrap() error { return e.cause }
 
 // checkWindow applies the lifetime cap, then the not-yet-valid and expiry
 // bounds, all inclusive at ClockSkew. The parser has already made

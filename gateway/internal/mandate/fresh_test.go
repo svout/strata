@@ -7,16 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/svout/strata/gateway/internal/idem"
+	"github.com/svout/strata/gateway/internal/store"
 	"github.com/svout/strata/gateway/internal/testutil"
 )
 
@@ -24,17 +27,8 @@ import (
 // Every test drives checkIntent or checkCart, the functions subtask 5 will
 // call, not checkWindow on its own.
 
-func redisNonces(t testing.TB, rdb *redis.Client) *idem.RedisNonces {
-	t.Helper()
-	n, err := idem.NewRedisNonces(rdb)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return n
-}
-
-// fakeStore is a nonceStore in memory. It counts calls, records keys, and
-// returns err if set.
+// fakeStore is a nonceStore in memory. It counts calls, records what was
+// claimed ("<agent>:<nonce>"), and returns err if set.
 type fakeStore struct {
 	mu    sync.Mutex
 	held  map[string]bool
@@ -45,11 +39,12 @@ type fakeStore struct {
 	ctxDone bool
 }
 
-func (s *fakeStore) Claim(ctx context.Context, key string, _ time.Duration) (bool, error) {
+func (s *fakeStore) Claim(ctx context.Context, agent uuid.UUID, nonce string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
 	s.ctxDone = ctx.Err() != nil
+	key := agent.String() + ":" + nonce
 	s.keys = append(s.keys, key)
 	if s.err != nil {
 		return false, s.err
@@ -62,6 +57,14 @@ func (s *fakeStore) Claim(ctx context.Context, key string, _ time.Duration) (boo
 	}
 	s.held[key] = true
 	return true, nil
+}
+
+// checkCartTx runs checkCart against the PostgreSQL store inside a
+// store.Serializable transaction, the way the payment path will (5d).
+func checkCartTx(ctx context.Context, pool *pgxpool.Pool, now time.Time, c VerifiedCart) error {
+	return store.Serializable(ctx, pool, func(tx pgx.Tx) error {
+		return checkCart(ctx, idem.NoncesIn(tx), now, c)
+	})
 }
 
 // The committed vectors' window and nonce, replaced by mandateAt. Each must
@@ -220,7 +223,8 @@ func TestCheckCart_RetentionCoversWindow(t *testing.T) {
 		t.Fatalf("the window does not end at %v", last)
 	}
 	// review B1: the retention must exceed the window by the margin, not
-	// merely equal it, because the TTL starts on Redis's clock.
+	// merely equal it, because a row's age is measured from claimed_at, on
+	// the database's clock. This is the sweep's lower bound (ADR-131).
 	if w := last.Sub(first); w+retentionMargin > NonceRetention || retentionMargin < ClockSkew {
 		t.Fatalf("window %s + margin %s exceeds retention %s, or the margin is under ClockSkew", w, retentionMargin, NonceRetention)
 	}
@@ -278,24 +282,43 @@ func TestCheckCart_RefusedCartClaimsNothing(t *testing.T) {
 	}
 }
 
-// A store error is ErrNonceStoreUnavailable, never ErrReplayed (AC5 keeps
-// "not authorised" and "couldn't tell" apart), and carries none of the
-// store error's text, which can hold an address.
-func TestCheckCart_StoreErrorFailsClosed(t *testing.T) {
+// A store error is passed through, never ErrReplayed (AC5 keeps "not
+// authorised" and "couldn't tell" apart): a serialization failure is found
+// by errors.As, as store.Serializable's retry needs (ADR-131), and any other
+// error unwraps to itself. The text is fixed, with only the SQLSTATE added,
+// so a network error's address (or a PgError's message) never reaches it.
+// Removing the pass-through (returning a bare sentinel) or wrapping with
+// %v turns the errors.As/Is checks red; wrapping with fmt's %w puts the
+// cause's text in and turns the text checks red.
+func TestCheckCart_StoreErrorPassesThrough(t *testing.T) {
 	t.Parallel()
-	s := &fakeStore{err: errors.New("dial tcp 10.0.0.7:6379: connection refused")}
-	err := checkCart(t.Context(), s, time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t)))
-	if !errors.Is(err, ErrNonceStoreUnavailable) || errors.Is(err, ErrReplayed) {
-		t.Fatalf("err = %v, want ErrNonceStoreUnavailable only", err)
+	serialization := &pgconn.PgError{Code: "40001", Message: "could not serialize access, row 10.0.0.7"}
+	network := errors.New("write tcp 10.0.0.7:5432: broken pipe")
+	for name, c := range map[string]struct {
+		cause    error
+		wantText string
+	}{
+		"serialization failure": {fmt.Errorf("idem: claim cart nonce: %w", serialization), "mandate: claim cart nonce: SQLSTATE 40001"},
+		"network error":         {network, "mandate: claim cart nonce failed"},
+	} {
+		err := checkCart(t.Context(), &fakeStore{err: c.cause}, time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t)))
+		if !errors.Is(err, c.cause) || errors.Is(err, ErrReplayed) || errors.Is(err, ErrNonceStoreUnavailable) {
+			t.Errorf("%s: err = %v, want the store's error passed through, and not a replay", name, err)
+		}
+		if err != nil && err.Error() != c.wantText {
+			t.Errorf("%s: text = %q, want %q", name, err.Error(), c.wantText)
+		}
 	}
-	if strings.Contains(err.Error(), "10.0.0.7") {
-		t.Fatalf("store error text leaked: %v", err)
+	err := checkCart(t.Context(), &fakeStore{err: fmt.Errorf("x: %w", serialization)}, time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t)))
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "40001" {
+		t.Fatalf("errors.As found no 40001 in %v: store.Serializable wouldn't retry", err)
 	}
 }
 
 // review S3: when the caller's context has ended, the store's error is the
-// context's, not an outage: checkCart returns ctx.Err(), never
-// ErrNonceStoreUnavailable or ErrReplayed. Still a refusal.
+// context's, not the store's: checkCart returns ctx.Err(), never the store
+// error or ErrReplayed. Still a refusal.
 func TestCheckCart_CancelledContext(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -305,12 +328,13 @@ func TestCheckCart_CancelledContext(t *testing.T) {
 	if !s.ctxDone {
 		t.Fatal("the store did not see the ended context: the test checks nothing")
 	}
-	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrNonceStoreUnavailable) || errors.Is(err, ErrReplayed) {
+	if !errors.Is(err, context.Canceled) || errors.As(err, new(claimError)) || errors.Is(err, ErrReplayed) {
 		t.Fatalf("err = %v, want context.Canceled only", err)
 	}
-	// A live context with a failing store is still an outage.
-	if err := checkCart(t.Context(), &fakeStore{err: errors.New("x")}, time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t))); !errors.Is(err, ErrNonceStoreUnavailable) {
-		t.Fatalf("live context: err = %v, want ErrNonceStoreUnavailable", err)
+	// A live context with a failing store is the store's error.
+	cause := errors.New("x")
+	if err := checkCart(t.Context(), &fakeStore{err: cause}, time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t))); !errors.Is(err, cause) {
+		t.Fatalf("live context: err = %v, want the store's error", err)
 	}
 }
 
@@ -346,8 +370,8 @@ func TestCheckCart_NonceScopedByKeyAgent(t *testing.T) {
 	if err := checkCart(t.Context(), s, now, lying); err != nil {
 		t.Fatal(err)
 	}
-	if want := "cart:" + testAgent.String() + ":" + n; s.keys[0] != want {
-		t.Fatalf("store key = %q, want %q (the key's agent, not the payload's)", s.keys[0], want)
+	if want := testAgent.String() + ":" + n; s.keys[0] != want {
+		t.Fatalf("claimed %q, want %q (the key's agent, not the payload's)", s.keys[0], want)
 	}
 
 	// B, first with A's nonce: its own namespace, so accepted.
@@ -366,224 +390,217 @@ func TestCheckCart_NonceScopedByKeyAgent(t *testing.T) {
 	}
 }
 
-// AC2, against Redis: a replay is refused, a fresh nonce is accepted, and
-// the stored key is the agent-scoped one with NonceRetention as its TTL.
-func TestCheckCart_ReplayRedis(t *testing.T) {
+// AC2, against PostgreSQL through store.Serializable: a replay is refused,
+// a fresh nonce is accepted, and the stored row is the agent-scoped one.
+func TestCheckCart_ReplayPostgres(t *testing.T) {
 	t.Parallel()
-	rdb := testutil.Redis(t)
-	store := redisNonces(t, rdb)
+	pool := testutil.Postgres(t)
 	v := testVerifier(t)
 	now := time.Unix(t0, 0)
 	n := freshNonce(t)
 	c := cartAt(t, v, t0, t0+60, n)
 
-	if err := checkCart(t.Context(), store, now, c); err != nil {
+	if err := checkCartTx(t.Context(), pool, now, c); err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	if err := checkCart(t.Context(), store, now, c); !errors.Is(err, ErrReplayed) {
+	if err := checkCartTx(t.Context(), pool, now, c); !errors.Is(err, ErrReplayed) {
 		t.Fatalf("replay: err = %v, want ErrReplayed", err)
 	}
-	if err := checkCart(t.Context(), store, now, cartAt(t, v, t0, t0+60, freshNonce(t))); err != nil {
+	if err := checkCartTx(t.Context(), pool, now, cartAt(t, v, t0, t0+60, freshNonce(t))); err != nil {
 		t.Fatalf("fresh nonce: %v", err)
 	}
-	key := "nonce:cart:" + testAgent.String() + ":" + n
-	if d := rdb.PTTL(t.Context(), key).Val(); d <= NonceRetention-time.Second || d > NonceRetention {
-		t.Fatalf("PTTL(%s) = %s, want about %s", key, d, NonceRetention)
+	// Two properties, so two checks (Ivan, 2027-01-01). The row count is the
+	// only check that sees a double insert: exactly one row for (nonce, key
+	// agent). It reads idem's table from here, a test-only exception to
+	// ADR-117 rule 2.
+	var rows int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM cart_nonces WHERE nonce = $1 AND agent_id = $2`, n, testAgent).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("rows for (nonce, key agent) = %d (%v), want 1", rows, err)
+	}
+	// Through the owner's API, the agent namespace behaves: held for the
+	// key's agent, free for another. Claim checks state by changing it, so
+	// this runs in a transaction that is always rolled back; don't reuse
+	// the pattern where the claim would commit.
+	probeDone := errors.New("probe: roll back")
+	err := store.Serializable(t.Context(), pool, func(tx pgx.Tx) error {
+		nonces := idem.NoncesIn(tx)
+		if held, err := nonces.Claim(t.Context(), testAgent, n); err != nil || held {
+			t.Errorf("claim for the key's agent = %v (%v), want false: held", held, err)
+		}
+		if free, err := nonces.Claim(t.Context(), uuid.New(), n); err != nil || !free {
+			t.Errorf("claim for another agent = %v (%v), want true: free", free, err)
+		}
+		return probeDone
+	})
+	if !errors.Is(err, probeDone) {
+		t.Fatalf("probe transaction: %v", err)
 	}
 }
 
-// burstSize is how many concurrent submissions of one cart the burst tests
-// make.
+// burstSize is how many concurrent submissions of one cart the burst test
+// makes.
 const burstSize = 32
 
-// claimBurst submits one cart burstSize times at once, through checkCart and
-// Redis, and counts the outcomes. Any other error fails the test.
-func claimBurst(t *testing.T, store *idem.RedisNonces) (ok, replayed, unavailable int) {
-	t.Helper()
+// AC2: burstSize concurrent submissions of one cart give exactly one success
+// and every other is a replay, through checkCart, the PostgreSQL store and
+// store.Serializable, with nothing else (no retry-limit failure, no other
+// error).
+//
+// The race is forced, not hoped for. Through testutil's 8-connection pool
+// the winner committed before the others began, so every loser saw its row
+// at once, no transaction retried, and the retry path went unexercised
+// (2027-01-01, first run: 32 attempts). Here each submission has its own
+// connection, and on its first attempt takes its snapshot and waits until
+// all burstSize have, before it claims. Every loser's snapshot then predates
+// the winner's commit.
+//
+// And at a bounded cost (Ivan, 2027-01-01): "1 accepted, 31 replayed" passes
+// whether it took 32 attempts or 300, so an outcome-only assertion would
+// hide a pathological retry loop. The bound is 2*burstSize - 1 attempts,
+// from how a racing claim ends (idem's TestClaimCartNonce_RaceOutcomes): a
+// loser whose snapshot predates the winner's commit gets 40001, and its
+// retry's new snapshot sees the row (2 attempts); the winner takes 1. A
+// loser can't retry twice, because only the winner's committed row fails
+// it, and by its retry that row is visible. More than that means conflicts
+// this reasoning doesn't cover. At least one retry must have happened, or
+// the race didn't, and the bound was checked against nothing.
+func TestCheckCart_ConcurrentClaimOnce(t *testing.T) {
+	t.Parallel()
+	base := testutil.Postgres(t)
+	cfg := base.Config()
+	cfg.MaxConns = burstSize
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
 	c := cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t))
+	var attempts atomic.Int64
+	// The barrier is released on every exit path and waited on against a
+	// timeout (review S2; root CLAUDE.md): a submission whose BEGIN or
+	// SELECT fails still arrives, through its deferred once, so the others
+	// go on and the test fails on that error instead of hanging to go
+	// test's 10-minute timeout.
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	arrive := func() {
+		if arrived.Add(1) == burstSize {
+			close(release)
+		}
+	}
+	errBarrier := errors.New("barrier: not every submission took its snapshot within 10 s")
 	errs := make(chan error, burstSize)
-	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for range burstSize {
 		wg.Go(func() {
-			<-start
-			errs <- checkCart(t.Context(), store, time.Unix(t0, 0), c)
+			var once sync.Once
+			defer once.Do(arrive)
+			first := true
+			errs <- store.Serializable(t.Context(), pool, func(tx pgx.Tx) error {
+				attempts.Add(1)
+				if first {
+					first = false
+					// The snapshot is taken at the transaction's first statement.
+					_, err := tx.Exec(t.Context(), "SELECT 1")
+					once.Do(arrive)
+					if err != nil {
+						return err
+					}
+					select {
+					case <-release:
+					case <-t.Context().Done():
+						return t.Context().Err()
+					case <-time.After(10 * time.Second):
+						return errBarrier
+					}
+				}
+				return checkCart(t.Context(), idem.NoncesIn(tx), time.Unix(t0, 0), c)
+			})
 		})
 	}
-	close(start)
 	wg.Wait()
 	close(errs)
+	var ok, replayed int
 	for err := range errs {
 		switch {
 		case err == nil:
 			ok++
 		case errors.Is(err, ErrReplayed):
 			replayed++
-		case errors.Is(err, ErrNonceStoreUnavailable):
-			unavailable++
 		default:
 			t.Errorf("unexpected error: %v", err)
 		}
 	}
-	return ok, replayed, unavailable
-}
-
-// warmPool opens n connections on rdb and leaves them idle in its pool, under
-// a deadline far longer than redisCallTimeout. The dials and handshakes then
-// happen here, not inside a claim's 50 ms.
-//
-// Each connection is held (rdb.Conn) until all n are open, so they are n
-// distinct connections. Concurrent PINGs don't guarantee that: a PING that
-// finishes first returns its connection, and a later one reuses it instead of
-// dialing (in CI that warmed 31 of 32, caught by the count below). Conn.Close
-// puts a healthy connection back in rdb's pool (go-redis StickyConnPool
-// freeConn). go-redis keeps idle connections (MaxIdleConns 0 closes none;
-// ConnMaxIdleTime is 30 min), and the count is checked, so a pool that dropped
-// them fails here rather than letting the burst dial again.
-func warmPool(t *testing.T, rdb *redis.Client, n int) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	held := make([]*redis.Conn, 0, n)
-	for range n {
-		cn := rdb.Conn()
-		held = append(held, cn)
-		if err := cn.Ping(ctx).Err(); err != nil {
-			t.Fatalf("warm: %v", err)
-		}
-	}
-	for _, cn := range held {
-		if err := cn.Close(); err != nil {
-			t.Fatalf("warm: return connection: %v", err)
-		}
-	}
-	if got := int(rdb.PoolStats().IdleConns); got < n {
-		t.Fatalf("warm: %d idle connections in the pool, want at least %d", got, n)
-	}
-}
-
-// AC2: burstSize concurrent submissions of one cart give exactly one success
-// and every other is a replay, through checkCart and Redis.
-//
-// The pool is warmed first, so this measures the claim, not connection set-up.
-// Cold, each submission had to dial a new connection inside its own 50 ms
-// budget. On a CI runner, just after the Redis container started, 16 of 32
-// came back unavailable (2026-12-31; go-redis waits for the dial on the
-// caller's context, internal/pool/pool.go queuedNewConn). The pool is larger
-// than the burst (warmPool checks), so no submission waits for a connection
-// either. Shedding under load is TestCheckCart_BurstShedsAsUnavailable's.
-func TestCheckCart_ConcurrentClaimOnce(t *testing.T) {
-	t.Parallel()
-	base := testutil.Redis(t)
-	opts := *base.Options()
-	opts.PoolSize = 2 * burstSize
-	rdb := redis.NewClient(&opts)
-	t.Cleanup(func() { _ = rdb.Close() })
-	warmPool(t, rdb, burstSize)
-
-	ok, replayed, unavailable := claimBurst(t, redisNonces(t, rdb))
 	if ok != 1 || replayed != burstSize-1 {
-		t.Fatalf("%d accepted, %d replays, %d unavailable; want 1, %d, 0", ok, replayed, unavailable, burstSize-1)
+		t.Fatalf("%d accepted, %d replays; want 1, %d", ok, replayed, burstSize-1)
+	}
+	a := attempts.Load()
+	t.Logf("%d transaction attempts for %d submissions", a, burstSize)
+	if a > 2*burstSize-1 {
+		t.Fatalf("%d transaction attempts for %d submissions, want at most %d", a, burstSize, 2*burstSize-1)
+	}
+	if a == burstSize {
+		t.Fatal("no transaction retried: the race didn't happen, so the bound checked nothing")
 	}
 }
 
-// slowConn delays every write by delay, so a command holds its connection at
-// least that long.
-type slowConn struct {
-	net.Conn
-	delay time.Duration
-}
-
-func (c slowConn) Write(b []byte) (int, error) {
-	time.Sleep(c.delay)
-	return c.Conn.Write(b)
-}
-
-// A documented capacity characteristic, not a bug: when acquiring a
-// connection takes longer than redisCallTimeout, a claim is refused as
-// unavailable, and since checkCart fails closed, so is the payment. What
-// still holds under load is that at most one submission succeeds, and every
-// other is a replay or unavailable, never a second success. The acquisition
-// is made slow on purpose, in the two ways it happens:
-//   - cold dial: every dial takes longer than the budget (what CI hit);
-//   - pool wait: a pool of 4 serves the burst, each command holding its
-//     connection for 10 ms, so later submissions queue past 50 ms.
-//
-// The production consequence and the store decision are SPEC-003's (3b,
-// subtask 5) and ADR-130's.
-func TestCheckCart_BurstShedsAsUnavailable(t *testing.T) {
+// The nonce's canonical form is held twice, by validNonce and by
+// cart_nonces_nonce_form (migration 00009), and the two must agree: a form
+// the parser accepts and the database refuses would fail a genuine cart,
+// and the reverse would leave the database weaker than it says. Checked on
+// every possible last character of a valid prefix (the unused-bits rule),
+// the lengths either side, and characters outside the alphabet. Each
+// candidate is claimed through the real store; the database's answer is
+// "claimed" or a check violation.
+func TestNonceForm_SchemaAgreesWithParser(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		name string
-		opts func(*redis.Options)
-		warm bool
-	}{
-		{"cold dial", func(o *redis.Options) {
-			d := &net.Dialer{}
-			o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				time.Sleep(60 * time.Millisecond) // longer than redisCallTimeout (50 ms)
-				return d.DialContext(ctx, network, addr)
-			}
-		}, false},
-		{"pool wait", func(o *redis.Options) {
-			o.PoolSize = 4
-			d := &net.Dialer{}
-			o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				cn, err := d.DialContext(ctx, network, addr)
-				if err != nil {
-					return nil, err
-				}
-				return slowConn{cn, 10 * time.Millisecond}, nil
-			}
-		}, true},
+	pool := testutil.Postgres(t)
+	// A fixed prefix, not a random one, and a 21-character candidate that
+	// ends in A: only that one tells a CHECK loosened to {20,21} apart
+	// (verify, 2027-01-01: with a random prefix it was caught about 1 run
+	// in 16).
+	prefix := strings.Repeat("b", 21)
+	candidates := []string{freshNonce(t), prefix, prefix[:20] + "A", prefix + "AA", strings.Repeat("%", 22), prefix[:20] + "+A", prefix[:20] + "/A", prefix + "=", prefix + "A\n"}
+	for _, r := range "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" {
+		candidates = append(candidates, prefix+string(r))
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			base := testutil.Redis(t)
-			opts := *base.Options()
-			tc.opts(&opts)
-			rdb := redis.NewClient(&opts)
-			t.Cleanup(func() { _ = rdb.Close() })
-			if tc.warm {
-				warmPool(t, rdb, opts.PoolSize)
-			}
-			ok, replayed, unavailable := claimBurst(t, redisNonces(t, rdb))
-			if ok > 1 {
-				t.Fatalf("%d accepted; at most one submission of a cart may succeed", ok)
-			}
-			if ok+replayed+unavailable != burstSize {
-				t.Fatalf("%d + %d + %d outcomes, want %d", ok, replayed, unavailable, burstSize)
-			}
-			if unavailable == 0 {
-				t.Fatalf("no submission shed (%d accepted, %d replays): the slowed acquisition didn't reach the budget, so this test measured nothing", ok, replayed)
-			}
-			t.Logf("%d accepted, %d replays, %d unavailable", ok, replayed, unavailable)
+	accepted := 0
+	for _, n := range candidates {
+		var claimErr error
+		_ = store.Serializable(t.Context(), pool, func(tx pgx.Tx) error {
+			_, claimErr = idem.NoncesIn(tx).Claim(t.Context(), uuid.New(), n)
+			return nil
 		})
+		var pgErr *pgconn.PgError
+		dbAccepts := claimErr == nil
+		if !dbAccepts && (!errors.As(claimErr, &pgErr) || pgErr.Code != "23514") {
+			t.Fatalf("%q: %v, want a claim or a check violation", n, claimErr)
+		}
+		if dbAccepts != validNonce(n) {
+			t.Errorf("%q: database accepts = %v, validNonce = %v", n, dbAccepts, validNonce(n))
+		}
+		if dbAccepts {
+			accepted++
+		}
+	}
+	// 1 fresh nonce and 4 last characters (A, Q, g, w) are valid; a check
+	// that accepted nothing, or everything, fails above, and this catches a
+	// candidate list that lost its valid entries.
+	if accepted != 5 {
+		t.Fatalf("%d candidates accepted, want 5", accepted)
 	}
 }
 
-// Redis down, end to end: the cart is refused as unavailable, and the error
-// doesn't carry the address.
-func TestCheckCart_RedisDownFailsClosed(t *testing.T) {
-	t.Parallel()
-	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", ContextTimeoutEnabled: true})
-	t.Cleanup(func() { _ = rdb.Close() })
-	err := checkCart(t.Context(), redisNonces(t, rdb), time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t)))
-	if !errors.Is(err, ErrNonceStoreUnavailable) {
-		t.Fatalf("err = %v, want ErrNonceStoreUnavailable", err)
-	}
-	if strings.Contains(err.Error(), "127.0.0.1") {
-		t.Fatalf("address leaked: %v", err)
-	}
-}
-
-// BenchmarkCheckCart is the mandate stage as subtask 5 will run it for a
-// cart: verify, then the window and the Redis claim. Each iteration has its
-// own nonce, signed before the timer starts. Local figure, needs Docker;
+// BenchmarkCheckCart is the mandate stage as the payment path will run it
+// for a cart (5d): verify, then the window and the claim, the claim in its
+// own SERIALIZABLE transaction on PostgreSQL. The transaction's begin and
+// commit are included, so this overstates the claim's share of a payment
+// transaction that would run them anyway. Each iteration has its own
+// nonce, signed before the timer starts. Local figure, needs Docker;
 // SPEC-003 AC7's number is subtask 7's.
 func BenchmarkCheckCart(b *testing.B) {
-	store := redisNonces(b, testutil.Redis(b))
+	pool := testutil.Postgres(b)
 	v := testVerifier(b)
 	now := time.Unix(t0, 0)
 	jws := make([][]byte, b.N)
@@ -596,7 +613,7 @@ func BenchmarkCheckCart(b *testing.B) {
 		start := time.Now()
 		c, err := v.VerifyCart(jws[i])
 		if err == nil {
-			err = checkCart(context.Background(), store, now, c)
+			err = checkCartTx(context.Background(), pool, now, c)
 		}
 		lat[i] = time.Since(start)
 		if err != nil {

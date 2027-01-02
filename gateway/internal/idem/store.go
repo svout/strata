@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
-// All of this package's SQL (ADR-117). It touches idempotency_keys only.
+// All of this package's SQL (ADR-117). It touches idempotency_keys and
+// cart_nonces only.
 
 // claim reads the key first, then inserts or overwrites it. Reading first
 // matters under SERIALIZABLE: when two transactions race to insert the same
@@ -95,4 +97,33 @@ func complete(ctx context.Context, tx pgx.Tx, key Key, hash [32]byte, resp Respo
 		return errors.New("idem: complete: key was not claimed for this request in this transaction")
 	}
 	return nil
+}
+
+// claimCartNonce inserts (nonce, agent) into cart_nonces unless it is already
+// there, and reports whether this call inserted it. One statement, unlike
+// claim above: ON CONFLICT DO NOTHING is the read-then-insert done by the
+// database, and no stored value has to be read back.
+//
+// What a claim of an already-claimed nonce returns under SERIALIZABLE
+// depends on when the other claim committed relative to this transaction's
+// snapshot. Observed on the pinned PostgreSQL 16, and pinned by
+// TestClaimCartNonce_RaceOutcomes and TestNonces_ClaimOnce:
+//   - committed before the snapshot (not a race): no row inserted, false;
+//   - committed after the snapshot, or still in flight and then committed
+//     (this claim waits on it): a serialization failure, 40001;
+//   - still in flight and then rolled back: this claim waits, then inserts,
+//     true.
+//
+// Every outcome is handled by design. The error is wrapped with %w, so
+// store.Serializable finds the 40001 and runs the transaction again, and
+// the new snapshot sees the row: false.
+func claimCartNonce(ctx context.Context, tx pgx.Tx, agent uuid.UUID, nonce string) (bool, error) {
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO cart_nonces (nonce, agent_id) VALUES ($1, $2)
+		ON CONFLICT (nonce, agent_id) DO NOTHING`,
+		nonce, agent)
+	if err != nil {
+		return false, fmt.Errorf("idem: claim cart nonce: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
