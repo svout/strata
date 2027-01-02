@@ -3,9 +3,9 @@
 //
 // A decision is the gateway's answer to one payment request from an
 // identified agent: accepted, refused, unavailable (fail-closed: we could not
-// find out) or error (our own bug). Every decision carries a reason code
-// (root CLAUDE.md), and the codes are a contract (SPEC-003 Design notes):
-// they are defined once, in this file. Adding a code is additive; renaming
+// find out; no rule gives it yet, see Unavailable) or error (our own bug).
+// Every decision carries a reason code (root CLAUDE.md), and the codes are a
+// contract (SPEC-003 Design notes): they are defined once, in this file. Adding a code is additive; renaming
 // or removing one is a breaking change for every agent platform that
 // branches on it.
 //
@@ -31,10 +31,17 @@ const (
 	Accepted Outcome = "accepted"
 	// Refused: a check said no. The agent can act on the code.
 	Refused Outcome = "refused"
-	// Unavailable: a check could not complete (a store did not answer), so
-	// the payment is refused without knowing whether it was authorised
-	// (fail closed, SPEC-003 AC5). Kept apart from Refused so that "we could
-	// not find out" is never reported as "you were not authorised".
+	// Unavailable: a check could not complete, so the payment is refused
+	// without knowing whether it was authorised (fail closed). Kept apart
+	// from Refused so that "we could not find out" is never reported as "you
+	// were not authorised".
+	//
+	// No rule gives it (TestOutcome_UnavailableUnused). The one rule that
+	// did, the nonce store's, went at SPEC-003 5b-ii: that store became the
+	// payment's own database at 5b-i, whose failure fails the request
+	// instead of producing a decision (ForMandate). Reserved pending subtask 8's key-store decision: removed
+	// if that store is PostgreSQL, since its failure would then be the same
+	// case. Migration 00008's CHECK still lists it.
 	Unavailable Outcome = "unavailable"
 	// Error: the gateway's own code went wrong (for example an unverified
 	// value reached a check). A programming error, not a client fault, so
@@ -57,9 +64,11 @@ var outcomes = []Outcome{Accepted, Refused, Unavailable, Error}
 //     case (SPLIT_PURCHASE) is what changes at P7, never the API.
 //   - The prefix says whose fault it is, and nothing else. A prefixed code
 //     (mandate_, cart_) is about what the caller sent; an unprefixed one
-//     (nonce_store_unavailable, internal_error) is about us. Every Refused
-//     code is prefixed and every Unavailable or Error code is not
-//     (TestCodes_PrefixMeansFault).
+//     (internal_error) is about us. Every Refused code is prefixed and
+//     every Unavailable or Error code is not
+//     (TestCodes_PrefixMeansFault). Its Unavailable half checks nothing
+//     while no rule gives Unavailable, until subtask 8 uses that outcome
+//     or removes it.
 //   - Whether to retry is a separate, explicit property of each code (retry,
 //     below), not inferred from the prefix. Fault and retryability are
 //     different axes: mandate_not_yet_valid is the caller's, yet the same
@@ -123,12 +132,7 @@ const (
 	CodeMandateNotYetValid     Code = "mandate_not_yet_valid"
 	CodeMandateExpired         Code = "mandate_expired"
 	CodeMandateReplayed        Code = "mandate_replayed"
-	// CodeNonceStoreUnavailable is the Unavailable outcome's code. Provisional:
-	// once 5b claims the nonce inside the payment's transaction, a store that
-	// can't answer is the database not answering, and 5b decides whether this
-	// code, and the Unavailable outcome, still exist. Removing them before
-	// the contract is published is free; afterwards it is a breaking change.
-	CodeNonceStoreUnavailable Code = "nonce_store_unavailable"
+	// A nonce store that can't answer has no code: see ForMandate.
 
 	// Chain: both mandates verified, but the cart is not within its intent.
 	// Each names the cart field that failed. cart_agent_id_not_signer is the
@@ -180,7 +184,6 @@ var mandateRules = []mandateRule{
 	{mandate.ErrNotYetValid, Refused, CodeMandateNotYetValid, retryDeferred},
 	{mandate.ErrExpired, Refused, CodeMandateExpired, retryNever},
 	{mandate.ErrReplayed, Refused, CodeMandateReplayed, retryNever},
-	{mandate.ErrNonceStoreUnavailable, Unavailable, CodeNonceStoreUnavailable, retryImmediate},
 
 	{mandate.ErrIntentDigestMismatch, Refused, CodeCartIntentDigestMismatch, retryNever},
 	{mandate.ErrAgentNotAuthorised, Refused, CodeCartSignerNotIntentAgent, retryNever},
@@ -226,9 +229,25 @@ func (c Code) Valid() bool { return slices.Contains(codes, c) }
 func (o Outcome) Valid() bool { return slices.Contains(outcomes, o) }
 
 // ForMandate maps an error from package mandate to its outcome and reason
-// code. ok is false for any other error, including a context error (the
-// client went away or the request deadline passed): that is not a judgement
-// about the mandate, and the caller decides what it means (SPEC-003 5d).
+// code. ok is false for any other error: that is not a judgement about the
+// mandate, so it is no decision, and the caller fails the request rather
+// than answering with a code (SPEC-003 5d). Two such errors are expected:
+//
+//   - a context error (the client went away or the request deadline passed);
+//   - the nonce store's error (mandate's claimError, SPEC-003 5b-ii): the
+//     database failing, since the store is the payment's transaction.
+//     Once 5d runs checkCart inside the payment's store.Serializable, a
+//     40001 or 40P01 is retried; if the attempts run out first it is 503
+//     try_again_later, if the request deadline does, 503 request_timeout;
+//     any other store error is 500 internal_error (payments/http.go). No
+//     test pins that mapping until 5d, whose subtask requires one. Mapping
+//     the error to a code here would hide the 40001 from that retry
+//     (gateway/CLAUDE.md, the collapsing rule). That it is unmapped is
+//     pinned by mandate's TestForMandate_ReplayedVsUnavailable.
+//
+// ok=false comes with an empty outcome, so ForMandate gives neither an
+// outcome to allow on; that the caller then fails the request is 5d's to
+// test.
 //
 // Matching is errors.Is, so a wrapped sentinel (a FieldError wrapping
 // ErrInvalidField) maps like the bare one. No mandate sentinel wraps

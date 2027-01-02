@@ -69,10 +69,11 @@ var (
 //
 // ErrReplayed is an authorisation refusal (this cart was already used). A
 // nonce store that can't answer is kept apart from it: reporting one as the
-// other is what SPEC-003 AC5 forbids. Since SPEC-003 5b-i that failure is
+// other is what SPEC-003 AC5 forbids. That failure has no sentinel: it is
 // the store's error passed through (checkCart's claimError), because the
-// store is the payment's own database transaction (ADR-131). Both refuse the
-// payment: the check fails closed, because a nonce that can't be claimed is
+// store is the payment's own database transaction (ADR-131), so it fails
+// that transaction rather than being judged here. Neither lets the payment
+// through: the check fails closed, because a nonce that can't be claimed is
 // a replay that can't be ruled out.
 var (
 	// ErrNotVerified: the value did not come from a successful VerifyIntent
@@ -86,11 +87,6 @@ var (
 	ErrExpired = errors.New("mandate: expired")
 	// ErrReplayed: this agent's cart nonce has already been claimed.
 	ErrReplayed = errors.New("mandate: nonce already used")
-	// ErrNonceStoreUnavailable: the nonce store did not answer, so whether
-	// the nonce was used is unknown. Returned by nothing since SPEC-003 5b-i
-	// (checkCart passes the store's error through); removed with its reason
-	// code at 5b-ii (Ivan, 2027-01-01).
-	ErrNonceStoreUnavailable = errors.New("mandate: nonce store unavailable")
 )
 
 // Chain errors (chain.go): both mandates verified, but the cart may not be

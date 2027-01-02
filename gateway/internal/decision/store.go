@@ -16,6 +16,21 @@ import (
 // update or delete (TestDecision_ExportedAPI), and the table's triggers
 // refuse them from any client, unless triggers are disabled (for example
 // session_replication_role = replica; locking that down is P5's).
+//
+// The record holds what was decided, not what was seen (Ivan, 2027-01-02).
+// A request that produced no decision leaves no row, deliberately: the
+// nonce store failing during the claim is one (SPEC-003 5b-ii; ForMandate
+// does not map it). Such a request leaves an access-log line with its
+// status and request ID (httpx.requestLog), but nothing countable until the
+// metrics export (SPEC-002 subtask 13). Until then an outage and a quiet
+// period look alike in the numbers, so that subtask is what the argument
+// that this absence is principled rests on, not a deferred extra.
+//
+// A different gap is not covered by this: a verified agent's unparseable
+// payload is decided (mandate_malformed) yet leaves no row, because the
+// verifier drops the signer on a parse error and there is no mandate id to
+// record. That is a decision the record can't yet hold, open for SPEC-003
+// 5c.
 
 // Ref identifies a mandate that was judged: its id and the SHA-256 of its
 // payload bytes (mandate.Signed.Digest). Never its content (SPEC-003 AC6).
