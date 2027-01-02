@@ -127,6 +127,13 @@ func TestInsert_EveryCodeAndOutcome(t *testing.T) {
 		}
 		used = append(used, r.outcome)
 	}
+	// No rule gives Unavailable (TestOutcome_UnavailableUnused), so it is
+	// inserted here by hand, with a code only so the row is well formed:
+	// this row probes the CHECK's outcome list, not a real decision.
+	if _, err := insert(ctx, pool, Record{SignerAgentID: uuid.New(), Outcome: Unavailable, Code: CodeInternalError}); err != nil {
+		t.Errorf("unavailable: %v", err)
+	}
+	used = append(used, Unavailable)
 	slices.Sort(used)
 	used = slices.Compact(used)
 	want := slices.Clone(outcomes)
@@ -134,8 +141,8 @@ func TestInsert_EveryCodeAndOutcome(t *testing.T) {
 	if !slices.Equal(used, want) {
 		t.Errorf("outcomes exercised = %q, want all of %q", used, want)
 	}
-	if n := count(ctx, t, pool); n != len(mandateRules)+1 {
-		t.Errorf("%d rows, want %d", n, len(mandateRules)+1)
+	if n := count(ctx, t, pool); n != len(mandateRules)+2 {
+		t.Errorf("%d rows, want %d", n, len(mandateRules)+2)
 	}
 }
 

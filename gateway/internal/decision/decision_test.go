@@ -171,17 +171,26 @@ func TestForMandate_MalformedAndUnauthorisedDistinct(t *testing.T) {
 	}
 }
 
-// AC5: a replay is a refusal; an unanswered nonce store is unavailability.
-// Both stop the payment, with different outcomes and codes.
-func TestForMandate_ReplayedVsUnavailable(t *testing.T) {
+// AC5's test, TestForMandate_ReplayedVsUnavailable, lives in package
+// mandate_test (mandate/formandate_test.go): it drives checkCart's real
+// store error, which this package can't build.
+
+// Unavailable is reserved, not in use: no rule gives it (see its doc), so
+// no code can claim "we could not find out" until a check is given that
+// outcome on purpose. Fails if a rule with the Unavailable outcome is added
+// without this test being changed with it.
+func TestOutcome_UnavailableUnused(t *testing.T) {
 	t.Parallel()
-	ro, rc, _ := ForMandate(mandate.ErrReplayed)
-	uo, uc, _ := ForMandate(mandate.ErrNonceStoreUnavailable)
-	if ro != Refused || rc != CodeMandateReplayed {
-		t.Errorf("replayed = %q, %q; want refused, %q", ro, rc, CodeMandateReplayed)
+	if len(mandateRules) == 0 {
+		t.Fatal("no rules: the test would check nothing")
 	}
-	if uo != Unavailable || uc != CodeNonceStoreUnavailable {
-		t.Errorf("store unavailable = %q, %q; want unavailable, %q", uo, uc, CodeNonceStoreUnavailable)
+	for _, r := range mandateRules {
+		if r.outcome == Unavailable {
+			t.Errorf("rule %v gives Unavailable (%q): decide subtask 8's key store first", r.err, r.code)
+		}
+	}
+	if !Unavailable.Valid() {
+		t.Error("Unavailable is no longer a valid outcome, but migration 00008's CHECK still lists it")
 	}
 }
 
@@ -283,10 +292,9 @@ func TestCodes_PrefixMeansFault(t *testing.T) {
 func TestCodes_Retry(t *testing.T) {
 	t.Parallel()
 	want := map[Code]retry{
-		CodeNonceStoreUnavailable: retryImmediate,
-		CodeInternalError:         retryImmediate,
-		CodeMandateNotYetValid:    retryDeferred,
-		CodeMandateUnknownKey:     retryDeferred,
+		CodeInternalError:      retryImmediate,
+		CodeMandateNotYetValid: retryDeferred,
+		CodeMandateUnknownKey:  retryDeferred,
 	}
 	for _, c := range Codes() {
 		got, ok := retryOf(c)

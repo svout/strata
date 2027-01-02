@@ -302,7 +302,7 @@ func TestCheckCart_StoreErrorPassesThrough(t *testing.T) {
 		"network error":         {network, "mandate: claim cart nonce failed"},
 	} {
 		err := checkCart(t.Context(), &fakeStore{err: c.cause}, time.Unix(t0, 0), cartAt(t, testVerifier(t), t0, t0+60, freshNonce(t)))
-		if !errors.Is(err, c.cause) || errors.Is(err, ErrReplayed) || errors.Is(err, ErrNonceStoreUnavailable) {
+		if !errors.Is(err, c.cause) || errors.Is(err, ErrReplayed) {
 			t.Errorf("%s: err = %v, want the store's error passed through, and not a replay", name, err)
 		}
 		if err != nil && err.Error() != c.wantText {

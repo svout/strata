@@ -104,8 +104,8 @@ func checkCart(ctx context.Context, store nonceStore, now time.Time, v VerifiedC
 	claimed, err := store.Claim(ctx, v.s.AgentID, v.m.Nonce)
 	if err != nil {
 		// The caller's context ended (client gone, request deadline): that
-		// is the request's failure, not the store's (review S3). Still a
-		// refusal, and ctx.Err()'s text is fixed.
+		// is the request's failure, not the store's (review S3). Still fails
+		// closed, and ctx.Err()'s text is fixed.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
