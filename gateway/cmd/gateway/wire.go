@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -53,17 +54,30 @@ type timings struct {
 	// recoverTimeout bounds one pass. A pass cut short leaves the rest of
 	// the backlog settling for the next one, which Recover is built for.
 	recoverTimeout time.Duration
+	// observeAcquire bounds waiting for a connection for the cart_nonces
+	// estimate, and observeTimeout bounds the read once it has one. They
+	// are separate so that waiting for a connection is never reported as the
+	// read failing (gateway CLAUDE.md, the acquisition rule; see
+	// readCartNonces).
+	observeAcquire time.Duration
+	observeTimeout time.Duration
 }
 
-// defaultTimings are the values Ivan approved at 10a-ii-b planning
-// (2026-10-21): lookup 1 s doubling to 30 s; Recover every 15 s, 1 s
-// doubling to 30 s after a failure.
+// defaultTimings: the lookup and Recover values are the ones Ivan approved
+// at 10a-ii-b planning (2026-10-21): lookup 1 s doubling to 30 s; Recover
+// every 15 s, 1 s doubling to 30 s after a failure. observeTimeout (1 s) is
+// SPEC-003 5b-iii's read budget (Ivan, 2027-01-02). observeAcquire (5 s) is
+// assumed, not measured: the same ceiling as lookupTimeout, approved as an
+// inherited value (Ivan, 2027-01-02). The observer logs how long each half
+// took (acquire_us, read_us), so it can be narrowed on data later.
 var defaultTimings = timings{
 	lookupRetry:    backoff{first: time.Second, max: 30 * time.Second},
 	lookupTimeout:  5 * time.Second,
 	recoverEvery:   15 * time.Second,
 	recoverRetry:   backoff{first: time.Second, max: 30 * time.Second},
 	recoverTimeout: time.Minute,
+	observeAcquire: 5 * time.Second,
+	observeTimeout: time.Second,
 }
 
 // wiring is what wireSettlement builds the payments Service from: settings
@@ -182,8 +196,154 @@ func wireSettlement(ctx context.Context, pool *pgxpool.Pool, w wiring, locker id
 	pay.set(svc.Handler(log))
 	log.LogAttrs(ctx, slog.LevelInfo, "rail wired", slog.String("rail", name))
 
+	// Once per process, after the gates open, so it never holds up
+	// readiness. A slow connection or a hung read delays the first Recover
+	// pass by at most observeAcquire + observeTimeout (6 s by default): the
+	// two deadlines run one after the other, not together.
+	//
+	// It must not return early or skip what follows on any outcome: it is a
+	// log line, and the next line is settlement recovery. An observer that
+	// could stop recoverLoop would switch off a critical path silently for a
+	// non-critical note. observeCartNonces returns nothing for that reason,
+	// and TestWireSettlement_ObserverFailureStillWires checks that recovery
+	// still runs after a failed estimate.
+	//
+	// This position is what makes a not_checked line mean a real failure:
+	// wiring gets here only once resolveClearing has seen the schema at
+	// store.LatestVersion or later, and migration 00009 creates
+	// cart_nonces, so the table exists. That is a dependency on the wiring
+	// rule (SPEC-002 14a), not a property of the observer. If wiring is ever
+	// allowed on an older schema, move this until the schema is at 00009,
+	// or every start of a stack not migrated yet logs a false not_checked
+	// Warn. TestWireSettlement_NonceObserverWaitsForItsTable pins it.
+	observeCartNonces(ctx, pool, log, tm.observeAcquire, tm.observeTimeout)
+
 	recoverLoop(ctx, svc, log, tm.recoverEvery, tm.recoverRetry, tm.recoverTimeout)
 	return nil
+}
+
+// cartNoncesMsg is the observer's one line. It says it is read once: a
+// gateway started while the table was small never looks again, and P6's
+// load work (restarts included) is the trigger that actually fires (SPEC-003
+// 5b decision 7). There is no ticker: a goroutine lifecycle isn't worth it
+// for a non-urgent threshold.
+const cartNoncesMsg = "cart_nonces row estimate (read once at startup; not re-checked while running)"
+
+// errObserveAcquire means no pooled connection came within observeAcquire.
+var errObserveAcquire = errors.New("no database connection for the cart_nonces estimate")
+
+// errObserveReadTimeout means the read itself ran past observeTimeout, told
+// apart from the other read failures (a missing table, a broken
+// connection) because an operator acts on them differently.
+var errObserveReadTimeout = errors.New("the cart_nonces estimate read timed out")
+
+// cartNonceObservation is one run of the observer: the estimate, or why
+// there is none, and how long each half took. The durations are logged so
+// observeAcquire, an assumed value, can be narrowed on measurements.
+type cartNonceObservation struct {
+	rows    int64
+	known   bool
+	err     error
+	acquire time.Duration // waiting for a connection, whether or not one came
+	read    time.Duration // the read; meaningful only if readRan
+	readRan bool
+}
+
+// observeCartNonces logs the cart_nonces row estimate once (SPEC-003 5b-iii),
+// the observer of decision 7's sweep trigger. It is a log line only, never
+// readiness: the threshold is "start thinking", and failing readiness over it
+// would turn a capacity note into an outage.
+func observeCartNonces(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger, acquireWithin, readWithin time.Duration) {
+	obs := readCartNonces(ctx, pool, acquireWithin, readWithin)
+	if ctx.Err() != nil {
+		return // shutting down: a not_checked line would be noise
+	}
+	logCartNonces(ctx, log, obs)
+}
+
+// readCartNonces acquires a connection under its own bound, then reads the
+// estimate under readWithin, so the read's budget covers the read alone.
+//
+// Usually the pool is warm here: resolveClearing's last attempt has just
+// used a connection and returned it (the stdlib *sql.DB built from the pool
+// keeps no idle connections of its own, SetMaxIdleConns(0) in
+// stdlib.OpenDBFromPool), and ledger.ClearingAccount read through the pool
+// directly. But warm is not guaranteed: the gates are open by now, so
+// payments and /readyz's pool.Ping compete for that connection, and a
+// busy or emptied pool makes this call wait or dial. Under one shared
+// 1-second deadline that wait would be reported as not_checked, a Warn, on
+// an ordinary start, which is how a reader learns to ignore the field
+// (gateway CLAUDE.md, the acquisition rule). TestReadCartNonces_AcquireOutsideReadBudget
+// pins the separation.
+func readCartNonces(ctx context.Context, pool *pgxpool.Pool, acquireWithin, readWithin time.Duration) cartNonceObservation {
+	var obs cartNonceObservation
+	start := time.Now()
+	actx, cancel := context.WithTimeout(ctx, acquireWithin)
+	conn, err := pool.Acquire(actx) // actx bounds only the wait; the connection outlives it
+	cancel()
+	obs.acquire = time.Since(start)
+	if err != nil {
+		obs.err = errObserveAcquire
+		return obs
+	}
+	defer conn.Release()
+	rctx, cancel := context.WithTimeout(ctx, readWithin)
+	defer cancel()
+	start = time.Now()
+	obs.rows, obs.known, obs.err = idem.EstimateCartNonces(rctx, conn)
+	obs.read, obs.readRan = time.Since(start), true
+	// idem's error is fixed text with the cause dropped, so the read's own
+	// deadline is checked here rather than through the error.
+	if obs.err != nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
+		obs.err = errObserveReadTimeout
+	}
+	return obs
+}
+
+// logCartNonces writes the observer's line. cart_nonces_estimate is a string
+// on purpose: a count, "unknown" (never analysed) or "not_checked" (the
+// read failed, with a reason), so the field can never show 0 for a table
+// nobody has measured. That suits a line a person reads, and no other
+// consumer: a string can't be thresholded. When SPEC-002 13's metrics export
+// lands, the metric is a number plus a separate status, not this field
+// copied across.
+//
+// Levels: Info for a count below the threshold or unknown; Warn at or above
+// idem.CartNonceSweepThreshold, and for not_checked, because a check that
+// didn't run says so. acquire_us is always logged; read_us only when the
+// read ran.
+func logCartNonces(ctx context.Context, log *slog.Logger, obs cartNonceObservation) {
+	level := slog.LevelInfo
+	attrs := make([]slog.Attr, 0, 5)
+	switch {
+	case obs.err != nil:
+		level = slog.LevelWarn
+		// The error's text is not logged: fixed reasons only, one per cause
+		// an operator would act on differently.
+		reason := "estimate could not be read"
+		switch {
+		case errors.Is(obs.err, errObserveAcquire):
+			reason = "no database connection within the acquire bound"
+		case errors.Is(obs.err, errObserveReadTimeout):
+			reason = "the read exceeded its budget"
+		case errors.Is(obs.err, idem.ErrCartNonceEstimateUnsupported):
+			reason = "server older than PostgreSQL 14"
+		}
+		attrs = append(attrs, slog.String("cart_nonces_estimate", "not_checked"), slog.String("reason", reason))
+	case !obs.known:
+		attrs = append(attrs, slog.String("cart_nonces_estimate", "unknown"))
+	default:
+		if obs.rows >= idem.CartNonceSweepThreshold {
+			level = slog.LevelWarn
+		}
+		attrs = append(attrs, slog.String("cart_nonces_estimate", strconv.FormatInt(obs.rows, 10)))
+	}
+	attrs = append(attrs, slog.Int64("threshold", idem.CartNonceSweepThreshold),
+		slog.Int64("acquire_us", obs.acquire.Microseconds()))
+	if obs.readRan {
+		attrs = append(attrs, slog.Int64("read_us", obs.read.Microseconds()))
+	}
+	log.LogAttrs(ctx, level, cartNoncesMsg, attrs...)
 }
 
 // errSchemaBehind means the database's schema is older than this binary
