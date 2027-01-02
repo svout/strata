@@ -11,7 +11,8 @@ import (
 )
 
 // All of this package's SQL (ADR-117). It touches idempotency_keys and
-// cart_nonces only.
+// cart_nonces only, plus one read of cart_nonces' statistics in pg_class
+// and the server version (estimateCartNonces).
 
 // claim reads the key first, then inserts or overwrites it. Reading first
 // matters under SERIALIZABLE: when two transactions race to insert the same
@@ -126,4 +127,28 @@ func claimCartNonce(ctx context.Context, tx pgx.Tx, agent uuid.UUID, nonce strin
 		return false, fmt.Errorf("idem: claim cart nonce: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// estimateCartNonces reads cart_nonces' reltuples and the server's version
+// in one statement. 'cart_nonces'::regclass resolves through search_path, as
+// claimCartNonce's INSERT does, so it reads the table the claims write to;
+// a missing table fails the cast (42P01), which is an error, not a count.
+// pg_class is readable by every role, so no grant is needed. reltuples is a
+// real (float4), scanned as float32: exact for whole numbers up to 2^24
+// (about 16.7 million), well above CartNonceSweepThreshold; past that it
+// rounds, which an estimate does anyway. The error is returned as is:
+// EstimateCartNonces replaces it with fixed text.
+func estimateCartNonces(ctx context.Context, q queryRower) (float64, int, error) {
+	var (
+		reltuples     float32
+		serverVersion int
+	)
+	err := q.QueryRow(ctx, `
+		SELECT c.reltuples, current_setting('server_version_num')::int
+		FROM pg_class c
+		WHERE c.oid = 'cart_nonces'::regclass`).Scan(&reltuples, &serverVersion)
+	if err != nil {
+		return 0, 0, err
+	}
+	return float64(reltuples), serverVersion, nil
 }

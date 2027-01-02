@@ -12,7 +12,10 @@
 // mechanism is the package's scope, and the name is kept for the first table
 // (Ivan, 2027-01-01). A third, unrelated claim table means renaming the
 // package to what it now holds, not adding the table here: "that's where
-// claims go" is how a package name stops describing its contents.
+// claims go" is how a package name stops describing its contents. Reading
+// cart_nonces' row estimate (EstimateCartNonces, SPEC-003 5b-iii) is not a
+// third claim table: it adds no table, so it neither fires that trigger nor
+// sets it aside. The trigger stands as written (Ivan, 2027-01-02).
 //
 // The record commits in the same transaction as the effect it protects
 // (ADR-118): the caller runs one store.Serializable transaction and calls
@@ -24,8 +27,9 @@
 // finds the completed key and replays it.
 //
 // Like ledger, this is a data-layer package (ADR-117): all its SQL is in
-// store.go, it touches idempotency_keys and cart_nonces only, and its
-// functions take the caller's pgx.Tx.
+// store.go, it touches idempotency_keys and cart_nonces only (plus a read
+// of cart_nonces' statistics in pg_class and the server version), and its
+// claim functions take the caller's pgx.Tx.
 package idem
 
 import (

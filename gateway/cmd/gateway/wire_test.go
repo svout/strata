@@ -27,6 +27,7 @@ import (
 
 	"github.com/svout/strata/gateway/internal/config"
 	"github.com/svout/strata/gateway/internal/httpx"
+	"github.com/svout/strata/gateway/internal/idem"
 	"github.com/svout/strata/gateway/internal/ledger"
 	"github.com/svout/strata/gateway/internal/payments"
 	"github.com/svout/strata/gateway/internal/rail"
@@ -42,6 +43,8 @@ var fastTimings = timings{
 	recoverEvery:   10 * time.Millisecond,
 	recoverRetry:   backoff{first: 5 * time.Millisecond, max: 20 * time.Millisecond},
 	recoverTimeout: 2 * time.Second,
+	observeAcquire: 2 * time.Second,
+	observeTimeout: time.Second,
 }
 
 // syncBuffer is a log sink that background goroutines may write to while
@@ -1058,5 +1061,297 @@ func TestMountedAPIs_HeadServedAsGet(t *testing.T) {
 				t.Errorf("%s: HEAD %s = %q, GET's = %q", path, h, head.Get(h), get.Get(h))
 			}
 		}
+	}
+}
+
+// SPEC-003 5b-iii: the cart_nonces estimate, logged once at startup.
+
+// observerLines returns the observer's log lines, decoded.
+func observerLines(t *testing.T, logs string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(logs), "\n") {
+		if !strings.Contains(line, cartNoncesMsg) {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("observer line isn't JSON: %v\n%s", err, line)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// The line's level, value and reason for each outcome, with the threshold
+// at both ends: one below is Info, the threshold itself is Warn. Each
+// not_checked cause has its own reason. The durations are always there for
+// the acquire, and for the read only when it ran. Through httpx.NewLogger,
+// so a redaction of any field would show here.
+func TestLogCartNonces(t *testing.T) {
+	t.Parallel()
+	const acquire, read = 1500 * time.Microsecond, 250 * time.Microsecond
+	for _, tc := range []struct {
+		name   string
+		obs    cartNonceObservation
+		level  string
+		value  string
+		reason string
+	}{
+		{"just below the threshold", cartNonceObservation{rows: idem.CartNonceSweepThreshold - 1, known: true, readRan: true}, "INFO", "999999", ""},
+		{"at the threshold", cartNonceObservation{rows: idem.CartNonceSweepThreshold, known: true, readRan: true}, "WARN", "1000000", ""},
+		{"analysed and empty", cartNonceObservation{known: true, readRan: true}, "INFO", "0", ""},
+		{"never analysed", cartNonceObservation{readRan: true}, "INFO", "unknown", ""},
+		{"read failed", cartNonceObservation{err: idem.ErrCartNonceEstimate, readRan: true}, "WARN", "not_checked", "estimate could not be read"},
+		{"read timed out", cartNonceObservation{err: errObserveReadTimeout, readRan: true}, "WARN", "not_checked", "the read exceeded its budget"},
+		{"no connection", cartNonceObservation{err: errObserveAcquire}, "WARN", "not_checked", "no database connection within the acquire bound"},
+		{"server below 14", cartNonceObservation{err: idem.ErrCartNonceEstimateUnsupported, readRan: true}, "WARN", "not_checked", "server older than PostgreSQL 14"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			log, logs := testLogger()
+			tc.obs.acquire = acquire
+			if tc.obs.readRan {
+				tc.obs.read = read
+			}
+			logCartNonces(t.Context(), log, tc.obs)
+			lines := observerLines(t, logs.String())
+			if len(lines) != 1 {
+				t.Fatalf("%d observer lines, want 1; logs:\n%s", len(lines), logs)
+			}
+			m := lines[0]
+			reason, hasReason := m["reason"]
+			if m["level"] != tc.level || m["cart_nonces_estimate"] != tc.value || m["threshold"] != float64(idem.CartNonceSweepThreshold) ||
+				hasReason != (tc.reason != "") || (hasReason && reason != tc.reason) {
+				t.Fatalf("line = %v, want level %s, estimate %q, threshold %d, reason %q", m, tc.level, tc.value, idem.CartNonceSweepThreshold, tc.reason)
+			}
+			readUS, hasRead := m["read_us"]
+			if m["acquire_us"] != float64(acquire.Microseconds()) || hasRead != tc.obs.readRan || (hasRead && readUS != float64(read.Microseconds())) {
+				t.Fatalf("line = %v, want acquire_us %d and read_us %d only if the read ran (%v)", m, acquire.Microseconds(), read.Microseconds(), tc.obs.readRan)
+			}
+		})
+	}
+}
+
+// onePool returns a one-connection pool on a migrated test database with
+// that connection already open and idle, so a test that takes it doesn't
+// dial (the warm-up BenchmarkClaimCartNonceConcurrent uses).
+func onePool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	cfg := testutil.Postgres(t).Config()
+	cfg.MaxConns = 1
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	c, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Release()
+	if n := pool.Stat().IdleConns(); n != 1 {
+		t.Fatalf("warm-up: %d idle connections, want 1", n)
+	}
+	return pool
+}
+
+// Waiting for a connection doesn't count against the read's budget: with
+// the pool's only connection held for three read budgets, the observer
+// still reads the estimate once it's released, and reports the wait in its
+// acquire time.
+//
+// The evidence that the wait really happened is the pool's waiting-acquire
+// counters, taken as a difference from a baseline after the held
+// connection is taken: the counters are cumulative, and without the
+// baseline a dial before the observer started would count as its wait.
+// Exactly one acquire must have waited, for at least the read budget; a
+// goroutine that started late fails here rather than passing without
+// testing anything. A single shared deadline (the mutant) reports
+// errObserveAcquire.
+func TestReadCartNonces_AcquireOutsideReadBudget(t *testing.T) {
+	t.Parallel()
+	pool := onePool(t)
+	held, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(held.Release) }
+	t.Cleanup(release) // released on every exit path
+	baseWait, baseN := pool.Stat().EmptyAcquireWaitTime(), pool.Stat().EmptyAcquireCount()
+
+	const readWithin = 100 * time.Millisecond
+	got := make(chan cartNonceObservation, 1)
+	go func() { got <- readCartNonces(t.Context(), pool, 5*time.Second, readWithin) }()
+	time.Sleep(3 * readWithin)
+	release()
+	var obs cartNonceObservation
+	select {
+	case obs = <-got:
+	case <-time.After(5 * time.Second):
+		t.Fatal("readCartNonces didn't return within 5 s of the connection's release")
+	}
+	if obs.err != nil || obs.known || !obs.readRan {
+		t.Fatalf("readCartNonces = %+v, want unknown with no error (the wait is outside the read budget)", obs)
+	}
+	st := pool.Stat()
+	if n := st.EmptyAcquireCount() - baseN; n != 1 {
+		t.Fatalf("%d acquires waited on the empty pool, want exactly 1 (the observer's)", n)
+	}
+	if w := st.EmptyAcquireWaitTime() - baseWait; w < readWithin {
+		t.Fatalf("the observer waited %v for a connection, want at least the read budget %v: the test didn't exercise the wait", w, readWithin)
+	}
+	if obs.acquire < readWithin {
+		t.Fatalf("observation's acquire time %v, want at least %v: the logged wait isn't the real one", obs.acquire, readWithin)
+	}
+}
+
+// No connection within the acquire bound is not_checked for that reason,
+// not the read failing, and the read never ran.
+func TestReadCartNonces_NoConnectionIsAcquireError(t *testing.T) {
+	t.Parallel()
+	pool := onePool(t)
+	held, err := pool.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(held.Release)
+	obs := readCartNonces(t.Context(), pool, 50*time.Millisecond, time.Second)
+	if !errors.Is(obs.err, errObserveAcquire) || obs.readRan {
+		t.Fatalf("readCartNonces with the pool held = %+v, want errObserveAcquire with no read", obs)
+	}
+}
+
+// A read past its own budget is its own cause, not a generic read failure.
+// A zero budget makes the deadline already past when the read starts, so
+// the timeout is certain rather than raced.
+func TestReadCartNonces_ReadTimeoutIsItsOwnReason(t *testing.T) {
+	t.Parallel()
+	pool := onePool(t)
+	obs := readCartNonces(t.Context(), pool, time.Second, 0)
+	if !errors.Is(obs.err, errObserveReadTimeout) || !obs.readRan {
+		t.Fatalf("readCartNonces with a zero read budget = %+v, want errObserveReadTimeout after the read ran", obs)
+	}
+}
+
+// cartNoncesMigration is 00009_cart_nonces.sql's version.
+const cartNoncesMigration = 9
+
+// recoverScans counts scans of payments_settling_idx, the partial index
+// only Recover's backlog query uses (payments' listSettlingSQL; migration
+// 00004): the evidence that passes ran. Not the table's scan counts: those
+// also grow from other statements' scans of payments (the migrations'
+// among them) reported after the baseline was taken, which let a mutant
+// that never ran a pass through (5b-iii review S4). Statistics arrive late,
+// so it's polled; passes run every 10 ms here (fastTimings), so the lag
+// doesn't matter.
+func recoverScans(t *testing.T, pool *pgxpool.Pool) int64 {
+	t.Helper()
+	var n int64
+	if err := pool.QueryRow(t.Context(),
+		"SELECT idx_scan FROM pg_stat_user_indexes WHERE indexrelname = 'payments_settling_idx'").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// startWiring runs wireSettlement in the background and stops it at
+// cleanup, failing if it doesn't stop.
+func startWiring(t *testing.T, pool *pgxpool.Pool, log *slog.Logger) (pay, hooks *gate) {
+	t.Helper()
+	pay, hooks = newGate(payGateTitle), newGate(hookGateTitle)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- wireSettlement(ctx, pool, wiring{webhookBound: 2}, nil, log, pay, hooks, fastTimings) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("wireSettlement didn't stop after cancel")
+		}
+	})
+	return pay, hooks
+}
+
+// The observer runs only once wiring has seen the schema at the latest
+// version, so on a stack migrated only to before cart_nonces it stays quiet,
+// and after `make migrate` it reports the new table as unknown, never a
+// false not_checked. It logs once: several Recover passes later there is
+// still one line (startup only, no ticker). This pins the dependency on the
+// wiring rule that wireSettlement's comment records, whatever the latest
+// migration is: it rolls back to before 00009, not one migration.
+func TestWireSettlement_NonceObserverWaitsForItsTable(t *testing.T) {
+	t.Parallel()
+	pool := testutil.Postgres(t)
+	db := stdlib.OpenDBFromPool(pool)
+	t.Cleanup(func() { _ = db.Close() })
+	p, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS("../../internal/store/migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.DownTo(t.Context(), cartNoncesMigration-1); err != nil {
+		t.Fatalf("roll back to before cart_nonces: %v", err)
+	}
+	log, logs := testLogger()
+	startWiring(t, pool, log)
+
+	// Evidence the wiring decided (and retried) before asserting "not yet".
+	waitFor(t, func() bool { return strings.Count(logs.String(), "schema older than this binary needs") >= 2 })
+	if n := len(observerLines(t, logs.String())); n != 0 {
+		t.Fatalf("%d observer lines before cart_nonces exists, want 0; logs:\n%s", n, logs)
+	}
+
+	if err := store.Up(t.Context(), db); err != nil {
+		t.Fatalf("store.Up: %v", err)
+	}
+	waitFor(t, func() bool { return len(observerLines(t, logs.String())) > 0 })
+	if m := observerLines(t, logs.String())[0]; m["cart_nonces_estimate"] != "unknown" || m["level"] != "INFO" {
+		t.Fatalf("observer line after migrating = %v, want INFO unknown (a new, never-analysed table)", m)
+	}
+
+	start := recoverScans(t, pool)
+	waitFor(t, func() bool { return recoverScans(t, pool) >= start+3 })
+	if n := len(observerLines(t, logs.String())); n != 1 {
+		t.Fatalf("%d observer lines after several Recover passes, want 1 (read once at startup); logs:\n%s", n, logs)
+	}
+}
+
+// A failed estimate is a not_checked Warn and nothing more: both gates
+// still open (a log line, never readiness) and settlement recovery still
+// runs, so a failing observer can't switch off a critical path.
+func TestWireSettlement_ObserverFailureStillWires(t *testing.T) {
+	t.Parallel()
+	pool := testutil.Postgres(t)
+	// Test-only access to cart_nonces from outside idem, as the Registry's
+	// Idempotency row allows for tests.
+	exec(t, pool, "ALTER TABLE cart_nonces RENAME TO cart_nonces_elsewhere")
+	log, logs := testLogger()
+	pay, hooks := startWiring(t, pool, log)
+
+	waitFor(t, func() bool { return len(observerLines(t, logs.String())) > 0 })
+	m := observerLines(t, logs.String())[0]
+	if m["cart_nonces_estimate"] != "not_checked" || m["level"] != "WARN" || m["reason"] != "estimate could not be read" {
+		t.Fatalf("observer line = %v, want WARN not_checked, reason \"estimate could not be read\"", m)
+	}
+	if !pay.ready() || !hooks.ready() {
+		t.Fatalf("a failed estimate closed a gate (payments ready %v, webhooks ready %v)", pay.ready(), hooks.ready())
+	}
+	start := recoverScans(t, pool)
+	waitFor(t, func() bool { return recoverScans(t, pool) >= start+3 })
+}
+
+// A context already cancelled when the observer runs (the gateway shutting
+// down) logs nothing: a not_checked Warn on every stop would be noise.
+func TestObserveCartNonces_ShutdownLogsNothing(t *testing.T) {
+	t.Parallel()
+	pool := testutil.Postgres(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	log, logs := testLogger()
+	observeCartNonces(ctx, pool, log, time.Second, time.Second)
+	if n := len(observerLines(t, logs.String())); n != 0 {
+		t.Fatalf("%d observer lines after shutdown, want 0; logs:\n%s", n, logs)
 	}
 }

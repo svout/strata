@@ -515,16 +515,7 @@ func BenchmarkClaimCartNonceConcurrent(b *testing.B) {
 			}
 			agent := uuid.New()
 			if prefill > 0 {
-				rows := make([][]any, prefill)
-				for i := range rows {
-					rows[i] = []any{newNonce(b), uuid.New()}
-				}
-				if _, err := pool.CopyFrom(b.Context(), pgx.Identifier{"cart_nonces"}, []string{"nonce", "agent_id"}, pgx.CopyFromRows(rows)); err != nil {
-					b.Fatal(err)
-				}
-				if _, err := pool.Exec(b.Context(), "ANALYZE cart_nonces"); err != nil {
-					b.Fatal(err)
-				}
+				prefillNonces(b, pool, prefill)
 			}
 			nonces := make([]string, b.N*k)
 			for i := range nonces {
@@ -558,6 +549,130 @@ func BenchmarkClaimCartNonceConcurrent(b *testing.B) {
 			claims := int64(b.N * k)
 			b.ReportMetric(float64(attempts.Load()-claims)/float64(claims), "retries/claim")
 			testutil.ReportLatency(b, "", lat)
+		})
+	}
+}
+
+// prefillNonces inserts n distinct claimed nonces in one COPY, then runs
+// ANALYZE so the planner (and reltuples) sees the table as it now is.
+func prefillNonces(tb testing.TB, pool *pgxpool.Pool, n int) {
+	tb.Helper()
+	rows := make([][]any, n)
+	for i := range rows {
+		rows[i] = []any{newNonce(tb), uuid.New()}
+	}
+	if _, err := pool.CopyFrom(tb.Context(), pgx.Identifier{"cart_nonces"}, []string{"nonce", "agent_id"}, pgx.CopyFromRows(rows)); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := pool.Exec(tb.Context(), "ANALYZE cart_nonces"); err != nil {
+		tb.Fatal(err)
+	}
+}
+
+// SPEC-003 5b-iii: the row estimate that decision 7's sweep trigger reads.
+
+// rawReltuples reads cart_nonces' reltuples directly, for a test's
+// precondition.
+func rawReltuples(t *testing.T, pool *pgxpool.Pool) float32 {
+	t.Helper()
+	var r float32
+	if err := pool.QueryRow(t.Context(), "SELECT reltuples FROM pg_class WHERE oid = 'cart_nonces'::regclass").Scan(&r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A table that has never been analysed reports unknown, not 0.
+//
+// No row is ever inserted into this test's table, and none may be: once a
+// table has rows, autovacuum can analyse it in the background, and the
+// precondition below would then fail intermittently. The precondition
+// checks the raw reltuples first, so if a fresh table ever stops reading -1
+// (a PostgreSQL change, or a fixture row), the test fails instead of
+// passing without exercising the "never analysed" case.
+func TestEstimateCartNonces_NeverAnalysedIsUnknown(t *testing.T) {
+	t.Parallel()
+	pool := testutil.Postgres(t)
+	if r := rawReltuples(t, pool); r != -1 {
+		t.Fatalf("precondition: a fresh cart_nonces has reltuples %v, want -1 (never analysed)", r)
+	}
+	rows, known, err := EstimateCartNonces(t.Context(), pool)
+	if err != nil || known || rows != 0 {
+		t.Fatalf("EstimateCartNonces = (%d, known %v, %v), want (0, known false, nil)", rows, known, err)
+	}
+}
+
+// After ANALYZE the estimate is the table's row count, exactly.
+//
+// The tolerance is zero on purpose; don't widen it. ANALYZE samples
+// 300 x default_statistics_target rows, 30,000 at the default of 100
+// (checked below as a precondition, not assumed), so a 2,000-row table is
+// read in full and reltuples is a count, not an extrapolation. A tolerance
+// would let a wrong reading pass. If this ever fails by a few rows, find
+// out why before loosening it.
+func TestEstimateCartNonces_AfterAnalyzeIsExact(t *testing.T) {
+	t.Parallel()
+	pool := testutil.Postgres(t)
+	const n = 2_000
+	var target string
+	if err := pool.QueryRow(t.Context(), "SHOW default_statistics_target").Scan(&target); err != nil {
+		t.Fatal(err)
+	}
+	if target != "100" {
+		t.Fatalf("precondition: default_statistics_target = %s, want 100 (the sample size this test's exactness rests on)", target)
+	}
+	prefillNonces(t, pool, n)
+	rows, known, err := EstimateCartNonces(t.Context(), pool)
+	if err != nil || !known || rows != n {
+		t.Fatalf("EstimateCartNonces = (%d, known %v, %v), want (%d, known true, nil)", rows, known, err, n)
+	}
+}
+
+// With no cart_nonces table the read fails, and the error is the fixed
+// sentinel: not a count, and no driver text (the relation's name, a
+// SQLSTATE or a server message).
+func TestEstimateCartNonces_TableMissingIsError(t *testing.T) {
+	t.Parallel()
+	pool := testutil.Postgres(t)
+	if _, err := pool.Exec(t.Context(), "ALTER TABLE cart_nonces RENAME TO cart_nonces_elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	rows, known, err := EstimateCartNonces(t.Context(), pool)
+	if !errors.Is(err, ErrCartNonceEstimate) || known || rows != 0 {
+		t.Fatalf("EstimateCartNonces = (%d, known %v, %v), want (0, known false, ErrCartNonceEstimate)", rows, known, err)
+	}
+	if err.Error() != ErrCartNonceEstimate.Error() {
+		t.Fatalf("error text %q carries more than the sentinel's", err)
+	}
+}
+
+// The interpretation at both ends of the version guard, and -1 against 0
+// on either side of it.
+func TestInterpretEstimate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		reltuples float64
+		version   int
+		rows      int64
+		known     bool
+		err       error
+	}{
+		{"never analysed", -1, 160000, 0, false, nil},
+		{"analysed empty", 0, 160000, 0, true, nil},
+		{"analysed", 2000, 160000, 2000, true, nil},
+		{"lowest supported, never analysed", -1, 140000, 0, false, nil},
+		{"lowest supported, empty", 0, 140000, 0, true, nil},
+		{"below 14, a 0 is ambiguous", 0, 139999, 0, false, ErrCartNonceEstimateUnsupported},
+		{"below 14, version checked before -1", -1, 139999, 0, false, ErrCartNonceEstimateUnsupported},
+		{"below 14, even a count", 2000, 139999, 0, false, ErrCartNonceEstimateUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, known, err := interpretEstimate(tc.reltuples, tc.version)
+			if rows != tc.rows || known != tc.known || !errors.Is(err, tc.err) || (tc.err == nil && err != nil) {
+				t.Fatalf("interpretEstimate(%v, %d) = (%d, %v, %v), want (%d, %v, %v)",
+					tc.reltuples, tc.version, rows, known, err, tc.rows, tc.known, tc.err)
+			}
 		})
 	}
 }
